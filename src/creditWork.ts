@@ -1,4 +1,9 @@
-import { CreditError, createCreditAccountLedger } from "./prepaid";
+import { createHash } from "node:crypto";
+import {
+  availableCredits,
+  CreditError,
+  createCreditAccountLedger,
+} from "./prepaid";
 import {
   createPostgresCreditAccountStore,
   type CreditSql,
@@ -33,6 +38,10 @@ export const canAffordCreditStep = (
   return budget - charged >= minimumCredits;
 };
 export type CreditWork = {
+  /** Opt-in metered authorization, separate from the initial reservation estimate. */
+  metered?: { maxCredits: number };
+  /** Already debited beyond the initial reservation; never settled twice. */
+  overageCharged?: number;
   admission?: CreditWorkAdmission;
   funding?: CreditWorkFunding;
   deferred?: DeferredCreditBinding;
@@ -140,7 +149,7 @@ export const createPostgresCreditWork = (
       await ledger(sql).execute(accountId, `work-settle:${workId}`, {
         kind: "settle",
         reservationId: `work:${workId}`,
-        credits: work.charged,
+        credits: work.charged - (work.overageCharged ?? 0),
       });
       work.status = failed ? "failed" : "completed";
       delete work.uncertain;
@@ -189,7 +198,7 @@ export const createPostgresCreditWork = (
         await ledger(sql).execute(accountId, `work-settle:${workId}`, {
           kind: "settle",
           reservationId: `work:${workId}`,
-          credits: work.charged,
+          credits: work.charged - (work.overageCharged ?? 0),
         });
         work.status = "completed";
         work.pause = { reason, revision: expectedRevision };
@@ -394,6 +403,7 @@ export const createPostgresCreditWork = (
       budget: number,
       admit?: () => Promise<CreditWorkAdmission>,
       funding?: CreditWorkFunding,
+      metered?: { maxCredits: number },
     ) => {
       id(accountId);
       id(workId);
@@ -407,6 +417,13 @@ export const createPostgresCreditWork = (
             "Promotional beneficiary mismatch",
           );
         id(funding.actorId);
+      }
+      if (metered) {
+        integer(metered.maxCredits);
+        if (metered.maxCredits < budget || funding)
+          throw new Error(
+            "Metered settlement requires member funding and a cap at least as large as the estimate",
+          );
       }
       integer(budget);
       if (!budget || !request || request.length > 256)
@@ -422,6 +439,7 @@ export const createPostgresCreditWork = (
           if (
             existing.request !== request ||
             existing.budget !== budget ||
+            existing.metered?.maxCredits !== metered?.maxCredits ||
             JSON.stringify(existing.funding) !== JSON.stringify(funding)
           )
             throw new Error("Credit work ID reused with different input");
@@ -457,6 +475,7 @@ export const createPostgresCreditWork = (
               }
             : {}),
           ...(funding ? { funding: { ...funding } } : {}),
+          ...(metered ? { metered: { maxCredits: metered.maxCredits } } : {}),
           request,
           budget,
           charged: 0,
@@ -477,13 +496,20 @@ export const createPostgresCreditWork = (
       eventId: string,
       credits: number,
       reference: string,
+      chargeLimit = credits,
     ) => {
       id(accountId);
       id(workId);
       id(eventId);
       integer(credits);
       id(reference);
+      integer(chargeLimit);
       return client.transaction(async (sql) => {
+        // Same account-before-work lock order as admission and settlement.
+        await sql.query(
+          `SELECT account_id FROM ${n}.accounts WHERE account_id = $1 FOR UPDATE`,
+          [accountId],
+        );
         const work = await read(sql, accountId, workId);
         if (!work) throw new Error("Credit work does not exist");
         const { rows } = await sql.query(
@@ -501,7 +527,37 @@ export const createPostgresCreditWork = (
         }
         if (work.status !== "running")
           throw new Error("Credit work already finished");
-        const charged = Math.min(credits, work.budget - work.charged);
+        const reserved = Math.min(
+          credits,
+          chargeLimit,
+          Math.max(0, work.budget - work.charged),
+        );
+        let extra = 0;
+        if (work.metered && !work.funding) {
+          const account = await ledger(sql).balance(accountId);
+          if (!account) throw new Error("Credit account does not exist");
+          extra = Math.min(
+            credits - reserved,
+            Math.max(0, chargeLimit - reserved),
+            Math.max(0, work.metered.maxCredits - work.charged - reserved),
+            availableCredits(account),
+          );
+          if (extra > 0) {
+            await ledger(sql).execute(
+              accountId,
+              `work-overage:${createHash("sha256")
+                .update(JSON.stringify([workId, eventId]))
+                .digest("hex")}`,
+              {
+                kind: "debit",
+                credits: extra,
+                reference,
+              },
+            );
+            work.overageCharged = (work.overageCharged ?? 0) + extra;
+          }
+        }
+        const charged = reserved + extra;
         work.charged += charged;
         work.absorbed += credits - charged;
         integer(work.charged);

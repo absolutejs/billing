@@ -93,3 +93,24 @@ across the chain for reporting. Never start the original plan from step zero.
 These methods do not grant an execution lease or approve an external action.
 The host must validate ownership and the immutable plan, acquire the execution
 lease, explicitly resume the saved pause, and reconcile uncertain outcomes.
+
+### Metered reservations versus explicit caps
+
+`begin(accountId, workId, request, estimate, admit, funding, { maxCredits })`
+opts member-funded work into metered settlement. `estimate` reserves the expected
+cost; `maxCredits` is the separately authorized ceiling. Omit this policy for a
+hard-budget reservation, including promotional sponsorships. Never derive an
+explicit customer authorization from an estimate or from wallet balance alone.
+
+`record` atomically consumes the original reservation and debits available
+additional credits. It never consumes another reservation or creates debt.
+Known cost above the cap or available funds is recorded in `absorbed`; it is not
+an unknown provider outcome. `overageCharged` identifies the already-debited
+portion, so `finish` settles only the original hold. Usage retries and finalization
+remain idempotent. All financial paths lock the account before the work row.
+
+A host sharing a cap across concurrent child work must reserve shared headroom
+before recording extra usage and pass the optional per-event `chargeLimit` to
+`record`. Keep that headroom claimed until the child finishes. The limit may only
+narrow the persisted authorization. Save provider results before recording usage;
+an accounting outage must not force a second paid provider call.
