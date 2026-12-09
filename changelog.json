@@ -1,256 +1,266 @@
 {
-  "contract": 1,
-  "name": "@absolutejs/billing",
-  "releases": [
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Settle opt-in metered estimate overruns atomically within available credits and explicit authorization caps",
-          "symbols": [
-            "CreditWork",
-            "createPostgresCreditWork"
-          ]
-        }
-      ],
-      "date": "2026-11-20",
-      "version": "0.20.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Quote processing-fee gross-ups with exact integer rounding",
-          "symbols": [
-            "grossUpProcessingFee"
-          ]
-        }
-      ],
-      "date": "2026-11-05",
-      "version": "0.19.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "fixed",
-          "summary": "Read Apollo paid lead credits directly and prioritize exhausted funding over request-rate allowances"
-        }
-      ],
-      "date": "2026-11-02",
-      "version": "0.18.2"
-    },
-    {
-      "changes": [
-        {
-          "kind": "fixed",
-          "summary": "Report Apollo person-enrichment request quotas separately from unavailable paid lead-credit balances"
-        }
-      ],
-      "date": "2026-11-01",
-      "version": "0.18.1"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add funded continuation segments and durable checkout return context without repeating prior work",
-          "symbols": [
-            "CreditWork",
-            "createPostgresCreditWork",
-            "CheckoutContinuation",
-            "CheckoutHandoff",
-            "createPostgresCheckoutHandoffs",
-            "checkoutHandoffPostgresSchemaSql"
-          ]
-        }
-      ],
-      "date": "2026-10-20",
-      "version": "0.18.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "fixed",
-          "summary": "Publish the scoped execution guard in a replacement npm artifact for the unavailable 0.17.1 download"
-        }
-      ],
-      "date": "2026-09-30",
-      "version": "0.17.2"
-    },
-    {
-      "changes": [
-        {
-          "kind": "fixed",
-          "summary": "Require an existing admitted scope when binding deferred stream execution"
-        }
-      ],
-      "date": "2026-09-30",
-      "version": "0.17.1"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add reusable paid execution scopes and opaque runtime-checked provider authorization capabilities"
-        }
-      ],
-      "date": "2026-09-30",
-      "version": "0.17.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add run-only promotional credit funding with no spendable remainder and structured credit errors",
-          "symbols": [
-            "LedgerEntry",
-            "UsageAttribution",
-            "CreditReservation",
-            "CreditCommand",
-            "CreditWork",
-            "createPostgresCreditWork"
-          ]
-        }
-      ],
-      "date": "2026-09-30",
-      "version": "0.16.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add durable concurrent provider-cost and request admission with retained reservations for unknown outcomes"
-        }
-      ],
-      "date": "2026-09-24",
-      "version": "0.15.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Represent uncapped embedding plans separately from application budgets and report refused embeddings without assuming monthly exhaustion",
-          "symbols": [
-            "EmbeddingUsageSnapshot",
-            "readProviderBalances"
-          ]
-        }
-      ],
-      "date": "2026-09-16",
-      "version": "0.14.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "fixed",
-          "summary": "Ship a precompiled universal Vue credit picker and scoped CSS so consumers do not compile package SFCs into colliding client/server output paths."
-        }
-      ],
-      "date": "2026-09-13",
-      "version": "0.13.1"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add shared credit amount slider and presets with canonical pricing and atomic checkout quote replacement and payment locking.",
-          "symbols": [
-            "CheckoutHandoff",
-            "createPostgresCheckoutHandoffs",
-            "checkoutHandoffPostgresSchemaSql",
-            "CreditPurchaseCatalog",
-            "CreditPurchasePreset",
-            "quoteCreditAmount"
-          ]
-        }
-      ],
-      "date": "2026-09-13",
-      "version": "0.13.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add estimate-based background work admission while preserving exact-ID recovery and hard charge caps.",
-          "symbols": [
-            "CreditWork",
-            "CreditWorkAdmission",
-            "canAffordCreditStep",
-            "createPostgresCreditWork"
-          ]
-        }
-      ],
-      "date": "2026-09-13",
-      "version": "0.12.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "changed",
-          "summary": "Add bound compare-and-swap checkpoints for deferred credit work without releasing reserved credits.",
-          "symbols": [
-            "CreditWork",
-            "createPostgresCreditWork"
-          ]
-        }
-      ],
-      "date": "2026-09-13",
-      "version": "0.11.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Transfer reserved credit work to immutable deferred effect authorizations and settle only bound terminal outcomes",
-          "symbols": [
-            "CreditWork",
-            "DeferredCreditBinding",
-            "createPostgresCreditWork"
-          ]
-        }
-      ],
-      "date": "2026-09-13",
-      "version": "0.10.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "fixed",
-          "summary": "Bind serialized ledger, work and checkout JSON as text before casting, preventing PostgreSQL drivers from double-encoding state"
-        }
-      ],
-      "date": "2026-09-11",
-      "version": "0.9.1"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add bounded customer billing reports, receipt cursors and reconciled usage projections"
-        }
-      ],
-      "date": "2026-09-11",
-      "version": "0.9.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add single-use purchase-only checkout handoffs with hashed capabilities, account binding and CSRF verification"
-        }
-      ],
-      "date": "2026-09-11",
-      "version": "0.8.0"
-    },
-    {
-      "changes": [
-        {
-          "kind": "added",
-          "summary": "Add durable prepaid credit accounts, reservations, and capped idempotent work settlement"
-        }
-      ],
-      "date": "2026-09-11",
-      "version": "0.7.0"
-    }
-  ]
+	"contract": 1,
+	"name": "@absolutejs/billing",
+	"releases": [
+		{
+			"changes": [
+				{
+					"kind": "changed",
+					"summary": "License: production use depends on good standing under any commercial agreement with the Licensor, and the license gains a termination clause with a 30-day cure period"
+				}
+			],
+			"date": "2026-12-09",
+			"version": "0.20.1"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Settle opt-in metered estimate overruns atomically within available credits and explicit authorization caps",
+					"symbols": [
+						"CreditWork",
+						"createPostgresCreditWork"
+					]
+				}
+			],
+			"date": "2026-11-20",
+			"version": "0.20.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Quote processing-fee gross-ups with exact integer rounding",
+					"symbols": [
+						"grossUpProcessingFee"
+					]
+				}
+			],
+			"date": "2026-11-05",
+			"version": "0.19.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
+					"summary": "Read Apollo paid lead credits directly and prioritize exhausted funding over request-rate allowances"
+				}
+			],
+			"date": "2026-11-02",
+			"version": "0.18.2"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
+					"summary": "Report Apollo person-enrichment request quotas separately from unavailable paid lead-credit balances"
+				}
+			],
+			"date": "2026-11-01",
+			"version": "0.18.1"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add funded continuation segments and durable checkout return context without repeating prior work",
+					"symbols": [
+						"CreditWork",
+						"createPostgresCreditWork",
+						"CheckoutContinuation",
+						"CheckoutHandoff",
+						"createPostgresCheckoutHandoffs",
+						"checkoutHandoffPostgresSchemaSql"
+					]
+				}
+			],
+			"date": "2026-10-20",
+			"version": "0.18.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
+					"summary": "Publish the scoped execution guard in a replacement npm artifact for the unavailable 0.17.1 download"
+				}
+			],
+			"date": "2026-09-30",
+			"version": "0.17.2"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
+					"summary": "Require an existing admitted scope when binding deferred stream execution"
+				}
+			],
+			"date": "2026-09-30",
+			"version": "0.17.1"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add reusable paid execution scopes and opaque runtime-checked provider authorization capabilities"
+				}
+			],
+			"date": "2026-09-30",
+			"version": "0.17.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add run-only promotional credit funding with no spendable remainder and structured credit errors",
+					"symbols": [
+						"LedgerEntry",
+						"UsageAttribution",
+						"CreditReservation",
+						"CreditCommand",
+						"CreditWork",
+						"createPostgresCreditWork"
+					]
+				}
+			],
+			"date": "2026-09-30",
+			"version": "0.16.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add durable concurrent provider-cost and request admission with retained reservations for unknown outcomes"
+				}
+			],
+			"date": "2026-09-24",
+			"version": "0.15.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Represent uncapped embedding plans separately from application budgets and report refused embeddings without assuming monthly exhaustion",
+					"symbols": [
+						"EmbeddingUsageSnapshot",
+						"readProviderBalances"
+					]
+				}
+			],
+			"date": "2026-09-16",
+			"version": "0.14.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
+					"summary": "Ship a precompiled universal Vue credit picker and scoped CSS so consumers do not compile package SFCs into colliding client/server output paths."
+				}
+			],
+			"date": "2026-09-13",
+			"version": "0.13.1"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add shared credit amount slider and presets with canonical pricing and atomic checkout quote replacement and payment locking.",
+					"symbols": [
+						"CheckoutHandoff",
+						"createPostgresCheckoutHandoffs",
+						"checkoutHandoffPostgresSchemaSql",
+						"CreditPurchaseCatalog",
+						"CreditPurchasePreset",
+						"quoteCreditAmount"
+					]
+				}
+			],
+			"date": "2026-09-13",
+			"version": "0.13.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add estimate-based background work admission while preserving exact-ID recovery and hard charge caps.",
+					"symbols": [
+						"CreditWork",
+						"CreditWorkAdmission",
+						"canAffordCreditStep",
+						"createPostgresCreditWork"
+					]
+				}
+			],
+			"date": "2026-09-13",
+			"version": "0.12.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "changed",
+					"summary": "Add bound compare-and-swap checkpoints for deferred credit work without releasing reserved credits.",
+					"symbols": [
+						"CreditWork",
+						"createPostgresCreditWork"
+					]
+				}
+			],
+			"date": "2026-09-13",
+			"version": "0.11.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Transfer reserved credit work to immutable deferred effect authorizations and settle only bound terminal outcomes",
+					"symbols": [
+						"CreditWork",
+						"DeferredCreditBinding",
+						"createPostgresCreditWork"
+					]
+				}
+			],
+			"date": "2026-09-13",
+			"version": "0.10.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
+					"summary": "Bind serialized ledger, work and checkout JSON as text before casting, preventing PostgreSQL drivers from double-encoding state"
+				}
+			],
+			"date": "2026-09-11",
+			"version": "0.9.1"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add bounded customer billing reports, receipt cursors and reconciled usage projections"
+				}
+			],
+			"date": "2026-09-11",
+			"version": "0.9.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add single-use purchase-only checkout handoffs with hashed capabilities, account binding and CSRF verification"
+				}
+			],
+			"date": "2026-09-11",
+			"version": "0.8.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
+					"summary": "Add durable prepaid credit accounts, reservations, and capped idempotent work settlement"
+				}
+			],
+			"date": "2026-09-11",
+			"version": "0.7.0"
+		}
+	]
 }
