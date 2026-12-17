@@ -255,6 +255,55 @@ const normalize = (command: CreditCommand): CreditCommand => {
       throw new Error("Invalid credit command");
   }
 };
+// Both replay and inspection compare canonical commands rather than raw JSON key order.
+const matchesCommand = (receipt: CreditReceipt, command: CreditCommand) =>
+  JSON.stringify(normalize(receipt.command)) === JSON.stringify(command);
+
+/** Read one persisted operation without executing a command or returning balances. */
+export async function inspectCreditReceipt(
+  store: CreditAccountStore,
+  accountId: string,
+  operationId: string,
+  expected: CreditCommand,
+) {
+  const observedAt = Date.now();
+  const report = (
+    outcome: "matched" | "missing" | "conflict" | "invalid" | "unavailable",
+  ) =>
+    ({
+      package: "@absolutejs/billing",
+      contract: 1,
+      kind: "credit-receipt",
+      observedAt,
+      outcome,
+    }) as const;
+  let command: CreditCommand;
+  try {
+    identity(accountId);
+    identity(operationId);
+    command = normalize(expected);
+  } catch {
+    return report("invalid");
+  }
+  try {
+    return await store.transaction(accountId, async (tx) => {
+      const receipt = await tx.receipt(operationId);
+      if (!receipt) return report("missing");
+      try {
+        validateCreditAccount(tx.account);
+        validateCreditAccount(receipt.account);
+        return report(
+          matchesCommand(receipt, command) ? "matched" : "conflict",
+        );
+      } catch {
+        return report("invalid");
+      }
+    });
+  } catch {
+    return report("unavailable");
+  }
+}
+
 export const createCreditAccountLedger = (store: CreditAccountStore) => ({
   initialize: async (accountId: string, seed: CreditAccount) => {
     identity(accountId);
@@ -277,10 +326,7 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
     return store.transaction(accountId, async (tx) => {
       const previous = await tx.receipt(operationId);
       if (previous) {
-        if (
-          JSON.stringify(normalize(previous.command)) !==
-          JSON.stringify(command)
-        )
+        if (!matchesCommand(previous, command))
           throw new Error("Credit operation ID reused with different input");
         return previous;
       }

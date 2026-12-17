@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import {
   availableCredits,
+  inspectCreditReceipt,
   createCreditAccountLedger,
   migrateLegacyCreditAccount,
   type CreditAccount,
@@ -726,4 +727,24 @@ test("unknown provider outcome cannot become a resumable funding pause", async (
     work.pauseDeferred("uncertain-pause", "job", binding, 1, "funding"),
   ).rejects.toThrow();
   expect((await ledger.balance("uncertain-pause"))?.reserved).toBe(10);
+});
+
+test("inspect persisted operations without issuing credits or disclosing the account", async () => {
+  const id = "PRIVATE_MARKER";
+  await ledger.initialize(id, seed(0));
+  const command = { kind: "grant", bucket: "purchased", credits: 400 } as const;
+  const inspect = (credits = 400) =>
+    inspectCreditReceipt(store, id, "grant-1", { ...command, credits });
+  expect((await inspect()).outcome).toBe("missing");
+  await ledger.execute(id, "grant-1", command);
+  await ledger.execute(id, "later", { kind: "debit", credits: 20 });
+  const result = await inspect();
+  expect(result.outcome).toBe("matched");
+  expect(JSON.stringify(result)).not.toContain(id);
+  expect((await inspect(401)).outcome).toBe("conflict");
+  expect((await inspect(-1)).outcome).toBe("invalid");
+  expect((await ledger.balance(id))?.purchasedRemaining).toBe(380);
+  expect(
+    (await inspectCreditReceipt(store, "absent", "grant-1", command)).outcome,
+  ).toBe("unavailable");
 });
