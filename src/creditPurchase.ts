@@ -1,3 +1,5 @@
+import { recordBillingProblem, recordBillingSuccess } from "./healthLog";
+
 export type CreditPurchaseCatalog = {
   minimumCents: number;
   maximumCents: number;
@@ -13,6 +15,11 @@ export type CreditPurchasePreset = {
   id: string;
   name: string;
   amountCents: number;
+};
+/* Nobody can buy that amount until the catalog is corrected. */
+const brokenCatalog = (message: string) => {
+  recordBillingProblem("catalog", "prices", "not-configured");
+  return new Error(message);
 };
 /** Canonical integer credit pricing shared by the server and amount picker. */
 export const quoteCreditAmount = (
@@ -31,7 +38,7 @@ export const quoteCreditAmount = (
     catalog.stepCents < 1 ||
     catalog.creditsPerCent < 1
   )
-    throw new Error("Invalid credit catalog");
+    throw brokenCatalog("Invalid credit catalog");
   if (
     !Number.isSafeInteger(amountCents) ||
     amountCents < catalog.minimumCents ||
@@ -51,14 +58,15 @@ export const quoteCreditAmount = (
     !Number.isSafeInteger(window.bonusPercent) ||
     window.bonusPercent < 0
   )
-    throw new Error("Invalid credit bonus schedule");
+    throw brokenCatalog("Invalid credit bonus schedule");
   const base = amountCents * catalog.creditsPerCent;
   const bonus = Math.floor((base * window.bonusPercent) / 100);
   if (
     !Number.isSafeInteger(base * window.bonusPercent) ||
     !Number.isSafeInteger(base + bonus)
   )
-    throw new Error("Credit quote exceeds safe integer range");
+    throw brokenCatalog("Credit quote exceeds safe integer range");
+  recordBillingSuccess("catalog", "prices");
   return {
     amountCents,
     credits: base + bonus,

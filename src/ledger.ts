@@ -18,6 +18,16 @@
 // owns the policy and the arithmetic, which is the part that is identical
 // everywhere — and the part that is worth getting wrong only once.
 
+import {
+  billingFailureKind,
+  recordBillingFailure,
+  recordBillingProblem,
+  recordBillingSuccess,
+  recordSpendingCap,
+  startBillingWait,
+  watchBilling,
+} from "./healthLog";
+
 /** Stable server-side correlation; identifiers are not authorization credentials.
  * Unknown external-host spend must remain unknown, never inferred as zero. */
 export type UsageAttribution = {
@@ -109,8 +119,21 @@ export const createUsageLedger = (options: UsageLedgerOptions): UsageLedger => {
     overCap: async (capSubUnits, since) => {
       if (!store.spentSince) return false;
       try {
-        return (await store.spentSince(since)) >= capSubUnits;
-      } catch {
+        const spent = await store.spentSince(since);
+        // A total that isn't a number compares as "under the cap" forever.
+        if (!Number.isFinite(spent)) {
+          recordBillingProblem("cap", "spent", "error");
+          return false;
+        }
+        recordBillingSuccess("cap", "spent");
+        recordSpendingCap(spent >= capSubUnits);
+        return spent >= capSubUnits;
+      } catch (error) {
+        recordBillingProblem(
+          "cap",
+          "spent",
+          billingFailureKind(error) ?? "error",
+        );
         return false;
       }
     },
@@ -123,13 +146,29 @@ export const createUsageLedger = (options: UsageLedgerOptions): UsageLedger => {
       const entry: LedgerEntry = { ...input, credits };
       // The charge is the thing that must not be lost; it is awaited and its
       // failure propagates to the caller.
-      await store.commit(entry);
+      if (Number.isFinite(entry.amount) && Number.isFinite(entry.credits))
+        recordBillingSuccess("pricing", "events");
+      else recordBillingProblem("pricing", "events", "conflict");
+      await watchBilling("charges", "usage", () => store.commit(entry));
       // The rollup is a derived index — rebuildable from the ledger — so its
       // failure is reported, never raised.
       if (store.rollup) {
-        await store.rollup(entry).catch((error: unknown) => {
-          onRollupError?.(error, entry);
-        });
+        const done = startBillingWait("rollup");
+        // Nothing here may throw: the charge stands, and a caller that retries
+        // would charge again.
+        try {
+          await store.rollup(entry);
+          recordBillingSuccess("rollup", "daily");
+        } catch (error) {
+          recordBillingFailure("rollup", "daily", error);
+          try {
+            onRollupError?.(error, entry);
+          } catch (hookError) {
+            console.error("billing: onRollupError threw", hookError);
+          }
+        } finally {
+          done();
+        }
       }
 
       return entry;

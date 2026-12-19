@@ -1,3 +1,8 @@
+import {
+  recordBillingProblem,
+  recordBillingSuccess,
+  watchSqlClient,
+} from "./healthLog";
 import type { CreditSqlClient } from "./prepaidPostgres";
 export type ProviderReservation = {
   id: string;
@@ -12,6 +17,7 @@ export const createProviderBudget = (
   client: CreditSqlClient,
   table = "provider_request_budget",
 ) => {
+  const watched = watchSqlClient(client, "provider-budget");
   if (!/^[a-z][a-z0-9_]*$/u.test(table))
     throw new Error("Invalid provider budget table");
   const integer = (value: number) => {
@@ -32,7 +38,7 @@ export const createProviderBudget = (
       );
       if (!input.id || !input.scope || !input.period)
         throw new Error("Budget identity required");
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         await sql.query(
           "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
           [`provider-budget:${input.scope}:${input.period}`],
@@ -51,12 +57,15 @@ export const createProviderBudget = (
         if (
           Number(row?.requests ?? 0) >= input.maxRequests ||
           Number(row?.micros ?? 0) + input.reserveMicros > input.maxMicros
-        )
+        ) {
+          recordBillingProblem("provider-admission", "requests", "conflict");
           return false;
+        }
         await sql.query(
           `INSERT INTO ${table} (id,scope,period,reserved_micros,status) VALUES ($1,$2,$3,$4,'reserved')`,
           [input.id, input.scope, input.period, input.reserveMicros],
         );
+        recordBillingSuccess("provider-admission", "requests");
         return true;
       });
     },
@@ -73,10 +82,15 @@ export const createProviderBudget = (
       if (status === "fulfilled" && actualMicros === null)
         throw new Error("Fulfilled settlement requires known cost");
       // Unknown and interrupted attempts retain their reservation until reconciled.
-      await client.query(
-        `UPDATE ${table} SET status = $2, actual_micros = $3 WHERE id = $1 AND status IN ('reserved','unknown')`,
+      const { rows } = await watched.query(
+        `UPDATE ${table} SET status = $2, actual_micros = $3 WHERE id = $1 AND status IN ('reserved','unknown') RETURNING reserved_micros`,
         [id, status, actualMicros],
       );
+      if (status !== "fulfilled" || !rows[0] || actualMicros === null) return;
+      // Costing more than was set aside is how a budget is overrun.
+      if (actualMicros > Number(rows[0].reserved_micros))
+        recordBillingProblem("estimates", "requests", "conflict");
+      else recordBillingSuccess("estimates", "requests");
     },
   };
 };

@@ -5,6 +5,7 @@ import {
   type CreditReceipt,
   type CreditReservation,
 } from "./prepaid";
+import { markWatched, recordBillingProblem, watchSqlClient } from "./healthLog";
 export type CreditSql = {
   query: (
     query: string,
@@ -40,6 +41,7 @@ export const createPostgresCreditAccountStore = (
   schema = "billing_credits",
 ): CreditAccountStore => {
   const n = namespace(schema);
+  const watched = watchSqlClient(client, "credits");
   const read = async (sql: CreditSql, accountId: string, lock = false) => {
     const { rows } = await sql.query(
       `SELECT state FROM ${n}.accounts WHERE account_id = $1${lock ? " FOR UPDATE" : ""}`,
@@ -47,20 +49,25 @@ export const createPostgresCreditAccountStore = (
     );
     if (!rows[0]) return null;
     const state = rows[0].state as CreditAccount;
-    validateCreditAccount(state);
+    try {
+      validateCreditAccount(state);
+    } catch (error) {
+      recordBillingProblem("records", "accounts", "conflict");
+      throw error;
+    }
     return state;
   };
-  return {
+  return markWatched<CreditAccountStore>({
     initialize: async (accountId, seed) => {
       validateCreditAccount(seed);
-      await client.query(
+      await watched.query(
         `INSERT INTO ${n}.accounts (account_id, state, initial_state) VALUES ($1, $2::text::jsonb, $2::text::jsonb) ON CONFLICT DO NOTHING`,
         [accountId, JSON.stringify(seed)],
       );
     },
-    read: (accountId) => read(client, accountId),
+    read: (accountId) => read(watched, accountId),
     transaction: (accountId, run) =>
-      client.transaction(async (sql) => {
+      watched.transaction(async (sql) => {
         const account = await read(sql, accountId, true);
         if (!account) throw new Error("Credit account is not initialized");
         return run({
@@ -100,5 +107,5 @@ export const createPostgresCreditAccountStore = (
           },
         });
       }),
-  };
+  });
 };

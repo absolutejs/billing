@@ -1,3 +1,13 @@
+import {
+  billingFailureKind,
+  isStorageError,
+  isWatched,
+  recordBillingProblem,
+  recordBillingSuccess,
+  recordCreditDecision,
+  watchTransaction,
+} from "./healthLog";
+
 export class CreditError extends Error {
   readonly name = "CreditError";
   constructor(
@@ -345,21 +355,60 @@ export async function inspectCreditReceipt(
   }
 }
 
-export const createCreditAccountLedger = (store: CreditAccountStore) => ({
-  initialize: async (accountId: string, seed: CreditAccount) => {
-    identity(accountId);
-    validateCreditAccount(seed);
-    await store.initialize(accountId, seed);
-  },
-  receipt: (accountId: string, operationId: string) =>
-    store.transaction(identity(accountId), (tx) =>
-      tx.receipt(identity(operationId)),
-    ),
-  balance: async (accountId: string) => {
-    const account = await store.read(identity(accountId));
-    return account && expire({ ...account });
-  },
-  execute: async (
+/* Out of order is how payment providers deliver: the newer update already won. */
+class StaleSubscriptionError extends Error {}
+
+/** Any store's failures reach the health checks; the PostgreSQL one's do so by
+ *  itself. */
+const watchStore = (store: CreditAccountStore): CreditAccountStore => {
+  if (isWatched(store)) return store;
+
+  return {
+    initialize: (accountId, seed) =>
+      watchTransaction("credits", () => store.initialize(accountId, seed)),
+    read: (accountId) =>
+      watchTransaction("credits", () => store.read(accountId)),
+    transaction: (accountId, run) =>
+      watchTransaction("credits", ({ observe, rules }) =>
+        store.transaction(accountId, (tx) =>
+          rules(() =>
+            run({
+              account: tx.account,
+              receipt: (id) => observe(() => tx.receipt(id)),
+              reservation: (id) => observe(() => tx.reservation(id)),
+              save: (id, receipt) => observe(() => tx.save(id, receipt)),
+            }),
+          ),
+        ),
+      ),
+  };
+};
+const GRANTS = new Set(["grant", "period", "reverse", "subscription"]);
+const SPENDS = new Set(["debit", "reserve"]);
+/** Tell the health checks how one command went. */
+const recordCommand = (
+  accountId: string,
+  kind: CreditCommand["kind"],
+  failure?: { error: unknown },
+) => {
+  const error = failure?.error;
+  const refused =
+    error instanceof CreditError && error.code === "insufficient_credits";
+  if (SPENDS.has(kind) && (!failure || refused))
+    recordCreditDecision(accountId, refused);
+  const series = GRANTS.has(kind) ? "grants" : "charges";
+  if (!failure) return recordBillingSuccess(series, kind);
+  if (error instanceof CreditError || error instanceof StaleSubscriptionError)
+    return;
+  const meaning = isStorageError(error)
+    ? billingFailureKind(error)
+    : "conflict";
+  if (meaning) recordBillingProblem(series, kind, meaning);
+};
+
+export const createCreditAccountLedger = (store: CreditAccountStore) => {
+  const watched = watchStore(store);
+  const execute = async (
     accountId: string,
     operationId: string,
     input: CreditCommand,
@@ -367,7 +416,7 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
     identity(accountId);
     identity(operationId);
     const command = normalize(input);
-    return store.transaction(accountId, async (tx) => {
+    return watched.transaction(accountId, async (tx) => {
       const previous = await tx.receipt(operationId);
       if (previous) {
         if (!matchesCommand(previous, command))
@@ -406,7 +455,11 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
             command.periodId < account.periodId ||
             Date.parse(command.periodId) > Date.now()
           )
-            throw Error("Stale or mismatched subscription");
+            throw prior &&
+              prior.id === command.membershipId &&
+              prior.revision >= command.revision
+              ? new StaleSubscriptionError("Stale or mismatched subscription")
+              : Error("Stale or mismatched subscription");
           if (prior && command.periodId === account.periodId) {
             if (
               (account.periodAllowance !== command.allowance &&
@@ -579,8 +632,37 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
       await tx.save(operationId, receipt);
       return receipt;
     });
-  },
-});
+  };
+  return {
+    initialize: async (accountId: string, seed: CreditAccount) => {
+      identity(accountId);
+      validateCreditAccount(seed);
+      await watched.initialize(accountId, seed);
+    },
+    receipt: (accountId: string, operationId: string) =>
+      watched.transaction(identity(accountId), (tx) =>
+        tx.receipt(identity(operationId)),
+      ),
+    balance: async (accountId: string) => {
+      const account = await watched.read(identity(accountId));
+      return account && expire({ ...account });
+    },
+    execute: async (
+      accountId: string,
+      operationId: string,
+      input: CreditCommand,
+    ) => {
+      try {
+        const receipt = await execute(accountId, operationId, input);
+        recordCommand(accountId, input.kind);
+        return receipt;
+      } catch (error) {
+        recordCommand(accountId, input.kind, { error });
+        throw error;
+      }
+    },
+  };
+};
 
 /** Portal access and funded MCP access are independent. Period-only free
  * allowances do not silently unlock prepaid work; carryover grants may. */

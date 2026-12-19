@@ -5,6 +5,11 @@ import {
   createCreditAccountLedger,
 } from "./prepaid";
 import {
+  recordBillingAmounts,
+  recordUnresolved,
+  watchSqlClient,
+} from "./healthLog";
+import {
   createPostgresCreditAccountStore,
   type CreditSql,
   type CreditSqlClient,
@@ -90,6 +95,7 @@ export const createPostgresCreditWork = (
   schema = "billing_credits",
 ) => {
   const n = namespace(schema);
+  const watched = watchSqlClient(client, "work");
   const read = async (sql: CreditSql, accountId: string, workId: string) => {
     const { rows } = await sql.query(
       `SELECT state FROM ${n}.work WHERE account_id = $1 AND work_id = $2 FOR UPDATE`,
@@ -135,7 +141,7 @@ export const createPostgresCreditWork = (
   ) => {
     id(accountId);
     id(workId);
-    return client.transaction(async (sql) => {
+    return watched.transaction(async (sql) => {
       await sql.query(
         `SELECT account_id FROM ${n}.accounts WHERE account_id = $1 FOR UPDATE`,
         [accountId],
@@ -172,7 +178,7 @@ export const createPostgresCreditWork = (
       id(workId);
       id(reason);
       integer(expectedRevision);
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         await sql.query(
           `SELECT account_id FROM ${n}.accounts WHERE account_id=$1 FOR UPDATE`,
           [accountId],
@@ -235,7 +241,7 @@ export const createPostgresCreditWork = (
         throw new Error(
           "A continuation requires a new work and effect identity",
         );
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         await sql.query(
           `SELECT account_id FROM ${n}.accounts WHERE account_id=$1 FOR UPDATE`,
           [accountId],
@@ -302,7 +308,7 @@ export const createPostgresCreditWork = (
         value.length > 1_000_000
       )
         throw new Error("Invalid credit work checkpoint");
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         const work = await read(sql, accountId, workId);
         if (!work) throw new Error("Credit work does not exist");
         bindingMatches(work, binding);
@@ -326,7 +332,7 @@ export const createPostgresCreditWork = (
       id(workId);
       id(binding.effectId);
       id(binding.authorizationId);
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         const work = await read(sql, accountId, workId);
         if (!work) throw new Error("Credit work does not exist");
         if (work.deferred) {
@@ -352,7 +358,7 @@ export const createPostgresCreditWork = (
     ) => {
       id(accountId);
       id(workId);
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         const work = await read(sql, accountId, workId);
         if (!work) throw new Error("Credit work does not exist");
         bindingMatches(work, binding);
@@ -378,21 +384,38 @@ export const createPostgresCreditWork = (
         return finish(accountId, workId, result, outcome === "failed", binding);
       id(accountId);
       id(workId);
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         const work = await read(sql, accountId, workId);
         if (!work) throw new Error("Credit work does not exist");
         bindingMatches(work, binding);
         if (work.status === "running") {
+          if (!work.uncertain) recordUnresolved();
           work.uncertain = true;
           await save(sql, accountId, workId, work);
         }
         return work;
       });
     },
+    /** Work whose credits stay held until someone looks: its outcome is unknown,
+     * or nothing touched it for `staleAfterMs` (default a day), as after a
+     * crash. Counts only, for a health check or an operator's page. Reads every
+     * running row; on a large table add an index on `updated_at` where
+     * `state->>'status' = 'running'`. */
+    unresolved: async (staleAfterMs = 86_400_000) => {
+      integer(staleAfterMs);
+      const { rows } = await watched.query(
+        `SELECT count(*) FILTER (WHERE state->>'uncertain' = 'true') AS uncertain, count(*) FILTER (WHERE state->>'uncertain' IS DISTINCT FROM 'true' AND updated_at < now() - $1::double precision * interval '1 millisecond') AS stale FROM ${n}.work WHERE state->>'status' = 'running'`,
+        [staleAfterMs],
+      );
+      return {
+        stale: Number(rows[0]?.stale ?? 0),
+        uncertain: Number(rows[0]?.uncertain ?? 0),
+      };
+    },
     get: (accountId: string, workId: string) => {
       id(accountId);
       id(workId);
-      return client.transaction(
+      return watched.transaction(
         async (sql) => (await read(sql, accountId, workId)) ?? null,
       );
     },
@@ -428,7 +451,7 @@ export const createPostgresCreditWork = (
       integer(budget);
       if (!budget || !request || request.length > 256)
         throw new Error("Invalid credit work request");
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         // One account lock serializes competing claims, including absent work rows.
         await sql.query(
           `SELECT account_id FROM ${n}.accounts WHERE account_id = $1 FOR UPDATE`,
@@ -504,7 +527,7 @@ export const createPostgresCreditWork = (
       integer(credits);
       id(reference);
       integer(chargeLimit);
-      return client.transaction(async (sql) => {
+      return watched.transaction(async (sql) => {
         // Same account-before-work lock order as admission and settlement.
         await sql.query(
           `SELECT account_id FROM ${n}.accounts WHERE account_id = $1 FOR UPDATE`,
@@ -567,6 +590,12 @@ export const createPostgresCreditWork = (
           [accountId, workId, eventId, credits, charged, reference],
         );
         await save(sql, accountId, workId, work);
+        // Above the caller's own limit is a discount; the rest is cost the
+        // customer's budget didn't cover.
+        recordBillingAmounts("absorbed", "credits", {
+          failed: Math.max(0, Math.min(credits, chargeLimit) - charged),
+          ok: charged,
+        });
         return { charged, fresh: true };
       });
     },
