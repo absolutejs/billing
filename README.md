@@ -178,6 +178,73 @@ reservations. An authorization token is not a credit balance or a durable
 execution lease. TypeScript prevents accidental missing capabilities; runtime
 checks remain necessary for untrusted input and changing state.
 
+## Health checks
+
+`@absolutejs/billing/health` gives a status page its checks, for
+[`@absolutejs/health`](https://github.com/absolutejs/health):
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createBillingHealthChecks } from "@absolutejs/billing/health";
+
+const checker = createHealthChecker({
+  checks: createBillingHealthChecks({
+    group: "Payments",
+    // Optional: your `createPostgresCreditWork` store, so credits held by work
+    // a crashed process left behind are found too.
+    work: creditWork,
+  }),
+});
+```
+
+| Check                        | Audience | Warns                                                                                                    | Fails                                                                                                       |
+| ---------------------------- | -------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `billing_credits`            | public   | 1% of reads or changes of credit accounts failed, or one hasn't answered for a minute                    | 3 in a row or half of them; at once for missing tables or a refused password                                |
+| `billing_paid_work`          | public   | the same, for `credit-work`                                                                              | the same                                                                                                    |
+| `billing_checkout`           | public   | the same, for checkout handoffs                                                                          | the same; at once for a credit catalog that can't price an amount                                           |
+| `billing_payments`           | public   | the same over an hour, for what you hand to `recordPayment`                                              | the same; at once for a refused key                                                                         |
+| `billing_purchased_credits`  | public   | one purchase, renewal or refund was refused, in the last hour (an update that arrives late never counts) | 3 in a row couldn't be stored                                                                               |
+| `billing_charges`            | team     | 1% of charges failed, or 6 in a row didn't fit the customer's records                                    | 3 in a row or half of them                                                                                  |
+| `billing_daily_totals`       | team     | the ledger's rollup failed                                                                               | 3 in a row                                                                                                  |
+| `billing_pricing`            | team     | usage without a valid amount was left off an invoice or recorded                                         | never                                                                                                       |
+| `billing_spending_cap`       | team     | the cap is reached                                                                                       | the amount spent can't be read 3 times in a row: `overCap` then answers "no", so nothing stops overspending |
+| `billing_provider_budget`    | team     | half of the requests were refused because the budget is used up                                          | its table can't be read 3 times in a row                                                                    |
+| `billing_provider_estimates` | team     | 10% of requests cost more than was reserved, in the last hour                                            | never                                                                                                       |
+| `billing_provider_balances`  | team     | under $10 or a tenth of an allowance left, or a balance can't be read 3 times in a row                   | a provider has nothing left                                                                                 |
+| `billing_absorbed_cost`      | team     | 20% of credits used went over customers' budgets, in the last hour                                       | never                                                                                                       |
+| `billing_held_credits`       | team     | work ended without a known outcome, or (with `work`) sat untouched for a day                             | never                                                                                                       |
+| `billing_refusals`           | team     | half of at least 20 customers lacked the credits, in the last hour                                       | never                                                                                                       |
+| `billing_checkout_links`     | team     | half of at least 20 opened links were used or expired, in the last hour                                  | never                                                                                                       |
+| `billing_records`            | team     | a stored balance or checkout doesn't add up, in the last hour                                            | never                                                                                                       |
+| `billing_approvals`          | team     | paid work was refused 3 times in a row because its approval was closed, missing or mixed up              | never                                                                                                       |
+
+Everything records as it runs, except payments, which only your app sees:
+
+```ts
+import { recordPayment } from "@absolutejs/billing/health";
+
+try {
+  await stripe.paymentIntents.create(payment);
+  recordPayment("stripe");
+} catch (error) {
+  recordPayment("stripe", error); // a declined card never counts
+  throw error;
+}
+```
+
+`billing_provider_balances` uses the newest answer of `readProviderBalances`, up
+to 25 hours old, so it needs your app to call it now and then. Quiet is never
+broken. A customer without credits, a declined card and a policy that says no
+never count. Messages never hold accounts, amounts of one customer or error
+text.
+
+Options: `windowMs` (5 min), `failAfter` (3), `warnShare` (0.01),
+`warnAbsorbedShare` (0.2), `warnRefusedShare` (0.5), `lowBalance`
+(`{ amount: 10, share: 0.1 }`), `stuckAfterMs` (1 min), `work`,
+`staleWorkAfterMs` (a day), `graceMs` (2 min after start, while a failing check
+passes with `observed.wouldBe`), `exclude` and `describe`. The log is per
+process: each instance reports what it saw itself.
+
 ## Verifying a prepaid operation
 
 Use `inspectCreditReceipt(store, accountId, operationId, expectedCommand)` from `@absolutejs/billing/prepaid`. It reads the operation under the ledger's account lock, checks both account snapshots and uses the same command comparison as a retry. Save the result as JSON and run `absolute-doctor --billing --evidence receipt.json` within one minute with Doctor 0.22. The report omits account IDs, amounts and errors. A match confirms a recorded credit operation. Verify the upstream payment separately.

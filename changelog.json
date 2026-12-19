@@ -5,6 +5,49 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Anthropic spend is shown in dollars and covers all 30 days. It read cents as dollars, and only the first 7 days of the report.",
+					"symbols": [
+						"readProviderBalances"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "A Deepgram key that reports no balance shows an error instead of $0.00 left.",
+					"symbols": [
+						"readProviderBalances"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "`@absolutejs/billing/health`: 18 described health checks for `@absolutejs/health`, covering credits, paid work, checkout, payments, purchased credits, charges, daily totals, pricing, the spending cap, provider budgets and balances, held credits and stored records. `recordPayment` adds how payments went.",
+					"symbols": [
+						"createBillingHealthChecks",
+						"recordPayment",
+						"clearBillingHealthLog"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "A rollup that throws straight away, or an `onRollupError` hook that throws, no longer turns a recorded charge into a failure the caller retries and charges again.",
+					"symbols": [
+						"createUsageLedger"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "`unresolved(staleAfterMs?)` on the credit work store counts work whose credits stay held: its outcome is unknown, or a crash left it running.",
+					"symbols": [
+						"createPostgresCreditWork"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.23.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Preserve spending and reservations when a paid upgrade increases the current allowance",
 					"symbols": [

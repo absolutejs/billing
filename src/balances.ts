@@ -18,6 +18,8 @@
  * search calls and passes the latest snapshot in (`config.brave`).
  */
 
+import { recordProviderReading } from "./healthLog";
+
 const FETCH_TIMEOUT_MS = 6000;
 // The LLM providers' org cost-report endpoints are slow (OpenAI's regularly
 // takes ~6s); give them a generous timeout since the result is cached.
@@ -258,10 +260,13 @@ const sumBalances = (balances: unknown) => {
       ? balances.balances
       : [];
 
-  return rows.reduce<number>(
-    (total, row) => total + (isRecord(row) ? (numberOf(row.amount) ?? 0) : 0),
-    0,
-  );
+  const amounts = rows
+    .map((row) => (isRecord(row) ? numberOf(row.amount) : null))
+    .filter((amount): amount is number => amount !== null);
+
+  return amounts.length > 0
+    ? amounts.reduce((total, amount) => total + amount, 0)
+    : null;
 };
 
 const fetchDeepgramTotal = async (headers: Record<string, string>) => {
@@ -269,15 +274,18 @@ const fetchDeepgramTotal = async (headers: Record<string, string>) => {
     "https://api.deepgram.com/v1/projects",
     headers,
   );
-  let total = 0;
+  // "$0.00 left" must mean the money is gone, not that nothing was reported.
+  let total: number | null = null;
   for (const projectId of extractProjectIds(projects)) {
     // eslint-disable-next-line no-await-in-loop -- a couple of projects at most
     const balances = await fetchJson(
       `https://api.deepgram.com/v1/projects/${projectId}/balances`,
       headers,
     );
-    total += sumBalances(balances);
+    const sum = sumBalances(balances);
+    if (sum !== null) total = (total ?? 0) + sum;
   }
+  if (total === null) throw new Error("no balance reported for this key");
 
   return total;
 };
@@ -591,6 +599,7 @@ const openaiBalance = async (creds: { adminKey: string }) => {
 };
 
 // --- Anthropic: real spend (no balance API). Needs an sk-ant-admin key. ----
+// Amounts are decimal strings in cents.
 const sumAnthropicCosts = (data: unknown) => {
   const buckets = isRecord(data) && Array.isArray(data.data) ? data.data : [];
 
@@ -609,6 +618,37 @@ const sumAnthropicCosts = (data: unknown) => {
   }, 0);
 };
 
+// The report answers 7 days unless asked for more, 31 at most, and can split
+// even that over pages.
+const CENTS_PER_DOLLAR = 100;
+const MAX_COST_PAGES = 40;
+const fetchAnthropicCents = async (startedAt: string, adminKey: string) => {
+  let cents = 0;
+  let page: string | null = null;
+  for (let read = 0; read < MAX_COST_PAGES; read += 1) {
+    const url = new URL(
+      "https://api.anthropic.com/v1/organizations/cost_report",
+    );
+    url.searchParams.set("starting_at", startedAt);
+    url.searchParams.set("limit", String(COST_WINDOW_DAYS + 1));
+    if (page !== null) url.searchParams.set("page", page);
+    const data = await fetchJson(
+      url.href,
+      { "anthropic-version": "2023-06-01", "x-api-key": adminKey },
+      { timeoutMs: COST_FETCH_TIMEOUT_MS },
+    );
+    cents += sumAnthropicCosts(data);
+    page =
+      isRecord(data) &&
+      data.has_more === true &&
+      typeof data.next_page === "string"
+        ? data.next_page
+        : null;
+    if (page === null) return cents;
+  }
+  throw new Error("the cost report has too many pages");
+};
+
 const anthropicBalance = async (creds: { adminKey: string }) => {
   if (!creds.adminKey) {
     return unconfigured(
@@ -619,14 +659,10 @@ const anthropicBalance = async (creds: { adminKey: string }) => {
   }
   try {
     const startedAt = new Date(costWindowStart()).toISOString();
-    const data = await fetchJson(
-      `https://api.anthropic.com/v1/organizations/cost_report?starting_at=${startedAt}`,
-      { "anthropic-version": "2023-06-01", "x-api-key": creds.adminKey },
-      { timeoutMs: COST_FETCH_TIMEOUT_MS },
-    );
+    const cents = await fetchAnthropicCents(startedAt, creds.adminKey);
     const result: ProviderBalance = {
       ...base("anthropic", "Anthropic"),
-      detail: `${usd(sumAnthropicCosts(data))} spent (30d)`,
+      detail: `${usd(cents / CENTS_PER_DOLLAR)} spent (30d)`,
       kind: "cost",
       note: "No balance API — real provider-reported spend, not balance.",
       status: "ok",
@@ -663,5 +699,19 @@ export const readProviderBalances = async (
   if (config.anthropic) jobs.push(anthropicBalance(config.anthropic));
   if (config.openai) jobs.push(openaiBalance(config.openai));
 
-  return Promise.all(jobs);
+  const balances = await Promise.all(jobs);
+  for (const balance of balances) {
+    if (balance.status === "unconfigured") continue;
+    recordProviderReading(balance.provider, {
+      kind: balance.kind,
+      label: balance.label,
+      limit: balance.limit,
+      refused: balance.kind === "quota" && balance.status === "error",
+      remaining: balance.remaining,
+      status: balance.status,
+      unit: balance.unit,
+    });
+  }
+
+  return balances;
 };

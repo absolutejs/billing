@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { recordBillingProblem, recordBillingSuccess } from "./healthLog";
 
 export type PaidWorkContext = {
   userSub: string;
@@ -19,6 +20,14 @@ type WorkAdapter<W extends PaidWorkContext> = {
 };
 
 export class PaidWorkApprovalError extends Error {}
+
+/* A refusal no person can cause: the app lost or mixed up an approval. Reading
+ * a page, a job nobody approved and a pending review are the policy at work. */
+const lostApproval = (message: string) => {
+  recordBillingProblem("approvals", "policy", "conflict");
+
+  return new PaidWorkApprovalError(message);
+};
 
 /** Create once per application, using its trusted funded-work context. */
 export const createPaidWorkPolicy = <W extends PaidWorkContext>(
@@ -84,23 +93,20 @@ export const createPaidWorkPolicy = <W extends PaidWorkContext>(
   };
   const requirePaidWorkOwner = (userSub?: string | null) => {
     const work = currentCreditWork();
-    if (work?.closed) throw new PaidWorkApprovalError("Credit work is closed");
+    if (work?.closed) throw lostApproval("Credit work is closed");
     const actor = requester.getStore();
     const deferred = deferredRequester.getStore();
     if (actor?.actorId && (!work?.approvalId || work.actorId !== actor.actorId))
       throw new PaidWorkApprovalError(
         "Review and approve this paid action in Live mode before starting. No spending is authorized by impersonation alone.",
       );
-    if (deferred?.closed)
-      throw new PaidWorkApprovalError("Deferred approval is closed");
+    if (deferred?.closed) throw lostApproval("Deferred approval is closed");
     const owner =
       work?.userSub ?? deferred?.userSub ?? actor?.userSub ?? userSub;
     if (!owner?.trim())
-      throw new PaidWorkApprovalError("Paid work requires an attributed payer");
+      throw lostApproval("Paid work requires an attributed payer");
     if (work && userSub && userSub !== work.userSub)
-      throw new PaidWorkApprovalError(
-        "Paid work payer does not match its approval",
-      );
+      throw lostApproval("Paid work payer does not match its approval");
     if (actor?.readOnly)
       throw new PaidWorkApprovalError(
         "Reading a page does not authorize paid work",
@@ -168,27 +174,29 @@ export const createPaidWorkPolicy = <W extends PaidWorkContext>(
     }) as PaidAuthorization;
     capabilities.set(authorization, () => {
       if (work?.closed || deferred?.closed)
-        throw new PaidWorkApprovalError("Paid authorization is closed");
+        throw lostApproval("Paid authorization is closed");
       if (
         currentCreditWork() !== work ||
         requester.getStore() !== actor ||
         deferredRequester.getStore() !== deferred ||
         isBackgroundPaidWork() !== automatic
       )
-        throw new PaidWorkApprovalError(
+        throw lostApproval(
           "Paid authorization belongs to a different execution context",
         );
       return requirePaidWorkOwner(owner);
     });
+    recordBillingSuccess("approvals", "policy");
     return authorization;
   };
   const requirePaidAuthorization = (
     authorization: PaidAuthorization,
   ): string => {
     const validate = capabilities.get(authorization);
-    if (!validate)
-      throw new PaidWorkApprovalError("A valid paid authorization is required");
-    return validate();
+    if (!validate) throw lostApproval("A valid paid authorization is required");
+    const owner = validate();
+    recordBillingSuccess("approvals", "policy");
+    return owner;
   };
   return {
     authorizePaidWork,

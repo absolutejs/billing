@@ -1,4 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import {
+  recordBillingProblem,
+  recordBillingSuccess,
+  watchSqlClient,
+} from "./healthLog";
 import type { CreditSqlClient } from "./prepaidPostgres";
 
 export type CheckoutQuote = {
@@ -54,6 +59,11 @@ ALTER TABLE billing_checkout.handoffs ADD COLUMN IF NOT EXISTS replaced_by text;
 ALTER TABLE billing_checkout.handoffs ADD COLUMN IF NOT EXISTS continuation jsonb;
 CREATE INDEX IF NOT EXISTS handoffs_account ON billing_checkout.handoffs(account_id, id);
 `;
+/* A stored checkout nobody can finish, as opposed to a wrong request. */
+const unreadable = (message: string) => {
+  recordBillingProblem("records", "checkouts", "conflict");
+  return new Error(message);
+};
 const decode = (
   row: Record<string, unknown> | undefined,
 ): CheckoutHandoff | null => {
@@ -73,20 +83,20 @@ const decode = (
     typeof row.id !== "string" ||
     typeof row.account_id !== "string"
   )
-    throw new Error("Invalid checkout record");
+    throw unreadable("Invalid checkout record");
   const parsed = {
     productId: quote.productId,
     amountCents: quote.amountCents,
     currency: quote.currency,
     credits: quote.credits,
   };
-  if (!validQuote(parsed)) throw new Error("Invalid checkout quote");
+  if (!validQuote(parsed)) throw unreadable("Invalid checkout quote");
   const continuation = row.continuation as
     | CheckoutContinuation
     | null
     | undefined;
   if (continuation && !validContinuation(continuation))
-    throw new Error("Invalid checkout continuation");
+    throw unreadable("Invalid checkout continuation");
   return {
     ...(continuation ? { continuation } : {}),
     id: row.id,
@@ -102,138 +112,143 @@ const decode = (
 export const createPostgresCheckoutHandoffs = (
   db: CreditSqlClient,
   now = Date.now,
-) => ({
-  async issue(
-    accountId: string,
-    quote: CheckoutQuote,
-    continuation?: CheckoutContinuation,
-  ) {
-    if (continuation && !validContinuation(continuation))
-      throw new Error("Invalid checkout continuation");
-    if (!accountId || !validQuote(quote))
-      throw new Error("Invalid checkout request");
-    const code = secret();
-    const id = randomUUID();
-    const expiresAt = now() + lifetimeMs;
-    await db.query(
-      `INSERT INTO billing_checkout.handoffs(id,account_id,quote,code_hash,expires_at,continuation) VALUES ($1,$2,$3::text::jsonb,$4,$5,$6::text::jsonb)`,
-      [
-        id,
-        accountId,
-        JSON.stringify(quote),
-        hash(code),
-        expiresAt,
-        JSON.stringify(continuation ?? null),
-      ],
-    );
-    return { id, code, expiresAt };
-  },
-  /** Invoke only on a deliberate same-origin POST, never a preview GET.
-   * Atomic exchange makes concurrent redemption and link replay fail closed. */
-  async exchange(code: string, browserAccountId: string | null = null) {
-    if (!validSecret(code)) return null;
-    const session = secret();
-    const csrf = secret();
-    const expiresAt = now() + lifetimeMs;
-    const { rows } = await db.query(
-      `UPDATE billing_checkout.handoffs SET session_hash=$2,csrf_hash=$3,session_expires_at=$4 WHERE code_hash=$1 AND session_hash IS NULL AND expires_at>$5 AND ($6::text IS NULL OR account_id=$6) RETURNING *`,
-      [
-        hash(code),
-        hash(session),
-        hash(csrf),
-        expiresAt,
-        now(),
-        browserAccountId,
-      ],
-    );
-    const handoff = decode(rows[0]);
-    return handoff ? { handoff, session, csrf, expiresAt } : null;
-  },
-  /** Price changes create a new reference and retire the old capability atomically.
-   * The server computes quote; the browser supplies only its selected amount. */
-  async selectQuote(
-    session: string,
-    csrf: string,
-    expectedId: string,
-    quote: CheckoutQuote,
-    browserAccountId: string | null = null,
-  ) {
-    if (!validSecret(session) || !validSecret(csrf) || !validQuote(quote))
-      return null;
-    return db.transaction(async (tx) => {
-      const { rows } = await tx.query(
-        `SELECT * FROM billing_checkout.handoffs WHERE id=$1 AND session_hash=$2 AND csrf_hash=$3 AND session_expires_at>$4 AND payment_locked=false AND ($5::text IS NULL OR account_id=$5) FOR UPDATE`,
-        [expectedId, hash(session), hash(csrf), now(), browserAccountId],
-      );
-      const row = rows[0];
-      const old = decode(row);
-      if (!row || !old) return null;
+) => {
+  const watched = watchSqlClient(db, "checkout");
+  return {
+    async issue(
+      accountId: string,
+      quote: CheckoutQuote,
+      continuation?: CheckoutContinuation,
+    ) {
+      if (continuation && !validContinuation(continuation))
+        throw new Error("Invalid checkout continuation");
+      if (!accountId || !validQuote(quote))
+        throw new Error("Invalid checkout request");
+      const code = secret();
       const id = randomUUID();
-      await tx.query(
-        `UPDATE billing_checkout.handoffs SET session_hash=NULL,csrf_hash=NULL,session_expires_at=0,expires_at=0,payment_locked=true,replaced_by=$2 WHERE id=$1`,
-        [old.id, id],
-      );
-      const created = await tx.query(
-        `INSERT INTO billing_checkout.handoffs(id,account_id,quote,code_hash,expires_at,session_hash,csrf_hash,session_expires_at,continuation) VALUES ($1,$2,$3::text::jsonb,$4,$5,$6,$7,$5,$8::text::jsonb) RETURNING *`,
+      const expiresAt = now() + lifetimeMs;
+      await watched.query(
+        `INSERT INTO billing_checkout.handoffs(id,account_id,quote,code_hash,expires_at,continuation) VALUES ($1,$2,$3::text::jsonb,$4,$5,$6::text::jsonb)`,
         [
           id,
-          old.accountId,
+          accountId,
           JSON.stringify(quote),
-          hash(secret()),
-          row.session_expires_at,
-          hash(session),
-          hash(csrf),
-          JSON.stringify(old.continuation ?? null),
+          hash(code),
+          expiresAt,
+          JSON.stringify(continuation ?? null),
         ],
       );
-      return decode(created.rows[0]);
-    });
-  },
-  /** Freeze the exact reference before an external payment request. Repeated
-   * calls can reconcile that same payment, but can never change its quote. */
-  async lockPayment(
-    session: string,
-    csrf: string,
-    expectedId: string,
-    browserAccountId: string | null = null,
-  ) {
-    if (!validSecret(session) || !validSecret(csrf)) return null;
-    const { rows } = await db.query(
-      `UPDATE billing_checkout.handoffs SET payment_locked=true WHERE id=$1 AND session_hash=$2 AND csrf_hash=$3 AND session_expires_at>$4 AND ($5::text IS NULL OR account_id=$5) RETURNING *`,
-      [expectedId, hash(session), hash(csrf), now(), browserAccountId],
-    );
-    return decode(rows[0]);
-  },
-  /** Original assistant references follow amount changes without granting access
-   * to another account. Limit traversal so corrupt/cyclic history fails closed. */
-  async current(accountId: string, id: string) {
-    const { rows } = await db.query(
-      `WITH RECURSIVE chain AS (SELECT h.*,0 AS depth FROM billing_checkout.handoffs h WHERE h.id=$1 AND h.account_id=$2 UNION ALL SELECT h.*,c.depth+1 FROM billing_checkout.handoffs h JOIN chain c ON h.id=c.replaced_by WHERE h.account_id=$2 AND c.depth<100) SELECT * FROM chain WHERE replaced_by IS NULL LIMIT 1`,
-      [id, accountId],
-    );
-    return decode(rows[0]);
-  },
-  async authorize(
-    session: string,
-    csrf: string,
-    browserAccountId: string | null = null,
-  ) {
-    if (!validSecret(session) || !validSecret(csrf)) return null;
-    const { rows } = await db.query(
-      `SELECT * FROM billing_checkout.handoffs WHERE session_hash=$1 AND csrf_hash=$2 AND session_expires_at>$3 AND ($4::text IS NULL OR account_id=$4)`,
-      [hash(session), hash(csrf), now(), browserAccountId],
-    );
-    return decode(rows[0]);
-  },
-  /** Public IDs are not capabilities: status always requires account binding. */
-  async get(accountId: string, id: string) {
-    const { rows } = await db.query(
-      `SELECT * FROM billing_checkout.handoffs WHERE id=$1 AND account_id=$2`,
-      [id, accountId],
-    );
-    return decode(rows[0]);
-  },
-});
+      return { id, code, expiresAt };
+    },
+    /** Invoke only on a deliberate same-origin POST, never a preview GET.
+     * Atomic exchange makes concurrent redemption and link replay fail closed. */
+    async exchange(code: string, browserAccountId: string | null = null) {
+      if (!validSecret(code)) return null;
+      const session = secret();
+      const csrf = secret();
+      const expiresAt = now() + lifetimeMs;
+      const { rows } = await watched.query(
+        `UPDATE billing_checkout.handoffs SET session_hash=$2,csrf_hash=$3,session_expires_at=$4 WHERE code_hash=$1 AND session_hash IS NULL AND expires_at>$5 AND ($6::text IS NULL OR account_id=$6) RETURNING *`,
+        [
+          hash(code),
+          hash(session),
+          hash(csrf),
+          expiresAt,
+          now(),
+          browserAccountId,
+        ],
+      );
+      const handoff = decode(rows[0]);
+      if (handoff) recordBillingSuccess("links", "opened");
+      else recordBillingProblem("links", "opened", "conflict");
+      return handoff ? { handoff, session, csrf, expiresAt } : null;
+    },
+    /** Price changes create a new reference and retire the old capability atomically.
+     * The server computes quote; the browser supplies only its selected amount. */
+    async selectQuote(
+      session: string,
+      csrf: string,
+      expectedId: string,
+      quote: CheckoutQuote,
+      browserAccountId: string | null = null,
+    ) {
+      if (!validSecret(session) || !validSecret(csrf) || !validQuote(quote))
+        return null;
+      return watched.transaction(async (tx) => {
+        const { rows } = await tx.query(
+          `SELECT * FROM billing_checkout.handoffs WHERE id=$1 AND session_hash=$2 AND csrf_hash=$3 AND session_expires_at>$4 AND payment_locked=false AND ($5::text IS NULL OR account_id=$5) FOR UPDATE`,
+          [expectedId, hash(session), hash(csrf), now(), browserAccountId],
+        );
+        const row = rows[0];
+        const old = decode(row);
+        if (!row || !old) return null;
+        const id = randomUUID();
+        await tx.query(
+          `UPDATE billing_checkout.handoffs SET session_hash=NULL,csrf_hash=NULL,session_expires_at=0,expires_at=0,payment_locked=true,replaced_by=$2 WHERE id=$1`,
+          [old.id, id],
+        );
+        const created = await tx.query(
+          `INSERT INTO billing_checkout.handoffs(id,account_id,quote,code_hash,expires_at,session_hash,csrf_hash,session_expires_at,continuation) VALUES ($1,$2,$3::text::jsonb,$4,$5,$6,$7,$5,$8::text::jsonb) RETURNING *`,
+          [
+            id,
+            old.accountId,
+            JSON.stringify(quote),
+            hash(secret()),
+            row.session_expires_at,
+            hash(session),
+            hash(csrf),
+            JSON.stringify(old.continuation ?? null),
+          ],
+        );
+        return decode(created.rows[0]);
+      });
+    },
+    /** Freeze the exact reference before an external payment request. Repeated
+     * calls can reconcile that same payment, but can never change its quote. */
+    async lockPayment(
+      session: string,
+      csrf: string,
+      expectedId: string,
+      browserAccountId: string | null = null,
+    ) {
+      if (!validSecret(session) || !validSecret(csrf)) return null;
+      const { rows } = await watched.query(
+        `UPDATE billing_checkout.handoffs SET payment_locked=true WHERE id=$1 AND session_hash=$2 AND csrf_hash=$3 AND session_expires_at>$4 AND ($5::text IS NULL OR account_id=$5) RETURNING *`,
+        [expectedId, hash(session), hash(csrf), now(), browserAccountId],
+      );
+      return decode(rows[0]);
+    },
+    /** Original assistant references follow amount changes without granting access
+     * to another account. Limit traversal so corrupt/cyclic history fails closed. */
+    async current(accountId: string, id: string) {
+      const { rows } = await watched.query(
+        `WITH RECURSIVE chain AS (SELECT h.*,0 AS depth FROM billing_checkout.handoffs h WHERE h.id=$1 AND h.account_id=$2 UNION ALL SELECT h.*,c.depth+1 FROM billing_checkout.handoffs h JOIN chain c ON h.id=c.replaced_by WHERE h.account_id=$2 AND c.depth<100) SELECT * FROM chain WHERE replaced_by IS NULL LIMIT 1`,
+        [id, accountId],
+      );
+      return decode(rows[0]);
+    },
+    async authorize(
+      session: string,
+      csrf: string,
+      browserAccountId: string | null = null,
+    ) {
+      if (!validSecret(session) || !validSecret(csrf)) return null;
+      const { rows } = await watched.query(
+        `SELECT * FROM billing_checkout.handoffs WHERE session_hash=$1 AND csrf_hash=$2 AND session_expires_at>$3 AND ($4::text IS NULL OR account_id=$4)`,
+        [hash(session), hash(csrf), now(), browserAccountId],
+      );
+      return decode(rows[0]);
+    },
+    /** Public IDs are not capabilities: status always requires account binding. */
+    async get(accountId: string, id: string) {
+      const { rows } = await watched.query(
+        `SELECT * FROM billing_checkout.handoffs WHERE id=$1 AND account_id=$2`,
+        [id, accountId],
+      );
+      return decode(rows[0]);
+    },
+  };
+};
 
 /** Put the code in a fragment so previews, servers and referrers don't receive it.
  * The landing page must remove it before loading any third-party code. */

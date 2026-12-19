@@ -23,6 +23,8 @@
  * vendor SDK.
  */
 
+import { recordBillingProblem, recordBillingSuccess } from "./healthLog";
+
 // =============================================================================
 // Money primitives
 // =============================================================================
@@ -331,8 +333,14 @@ export const computeInvoice = ({
 
   for (const [key, dim] of Object.entries(plan.pricedDimensions)) {
     const quantity = usage[key] ?? 0;
-    if (!Number.isFinite(quantity) || quantity < 0) continue;
+    if (!Number.isFinite(quantity) || quantity < 0) {
+      recordBillingProblem("pricing", "invoices", "conflict");
+      continue;
+    }
     const result = computeDimension({ dim, quantity, rounding });
+    if (Number.isFinite(result.amountMicros))
+      recordBillingSuccess("pricing", "invoices");
+    else recordBillingProblem("pricing", "invoices", "conflict");
     if (result.amountMicros === 0 && result.chargedQuantity === 0) continue;
     const item: LineItem = {
       amountMicros: result.amountMicros,
