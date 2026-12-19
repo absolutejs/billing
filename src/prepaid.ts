@@ -19,6 +19,7 @@ export type CreditAccount = {
   periodEnd: string | null;
   periodAllowance: number;
   periodRemaining: number;
+  subscription?: { id: string; revision: number; revoked: boolean };
   purchasedRemaining: number;
   promotionalRemaining: number;
   debt: number;
@@ -39,7 +40,17 @@ export type CreditReservation = {
   /** Run-only promotional authorization; unused capacity is never refunded. */
   promotionalSponsor?: string;
 };
+export type SubscriptionAllowance = {
+  kind: "subscription";
+  membershipId: string;
+  revision: number;
+  periodId: string;
+  periodEnd: string;
+  allowance: number;
+  revoked: boolean;
+};
 export type CreditCommand =
+  | SubscriptionAllowance
   | { kind: "grant"; bucket: "purchased" | "promotional"; credits: number }
   | { kind: "reverse"; bucket: "purchased" | "promotional"; credits: number }
   | {
@@ -123,10 +134,20 @@ export const validateCreditAccount = (account: CreditAccount) => {
   if (account.periodRemaining > account.periodAllowance)
     throw new Error("Period balance exceeds its allowance");
 };
+function expire(account: CreditAccount) {
+  if (
+    account.subscription &&
+    (account.subscription.revoked ||
+      !account.periodEnd ||
+      Date.now() >= Date.parse(account.periodEnd))
+  )
+    account.periodRemaining = 0;
+  return account;
+}
 export const availableCredits = (account: CreditAccount) =>
   Math.max(
     0,
-    account.periodRemaining +
+    expire({ ...account }).periodRemaining +
       account.purchasedRemaining +
       account.promotionalRemaining -
       account.debt,
@@ -214,6 +235,22 @@ const normalize = (command: CreditCommand): CreditCommand => {
         kind: command.kind,
         bucket: command.bucket,
         credits: integer(command.credits),
+      };
+    case "subscription":
+      if (
+        typeof command.revoked !== "boolean" ||
+        !integer(command.revision) ||
+        periodIdentity(command.periodEnd) <= periodIdentity(command.periodId)
+      )
+        throw Error("Invalid subscription allowance");
+      return {
+        kind: command.kind,
+        membershipId: identity(command.membershipId),
+        revision: command.revision,
+        periodId: command.periodId,
+        periodEnd: command.periodEnd,
+        allowance: integer(command.allowance),
+        revoked: command.revoked,
       };
     case "period":
       return {
@@ -314,7 +351,10 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
     store.transaction(identity(accountId), (tx) =>
       tx.receipt(identity(operationId)),
     ),
-  balance: (accountId: string) => store.read(identity(accountId)),
+  balance: async (accountId: string) => {
+    const account = await store.read(identity(accountId));
+    return account && expire({ ...account });
+  },
   execute: async (
     accountId: string,
     operationId: string,
@@ -330,7 +370,7 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
           throw new Error("Credit operation ID reused with different input");
         return previous;
       }
-      const account = { ...tx.account };
+      const account = expire({ ...tx.account });
       validateCreditAccount(account);
       let reservation: CreditReservation | undefined;
       switch (command.kind) {
@@ -353,7 +393,50 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
           account.debt += command.credits - covered;
           break;
         }
+        case "subscription": {
+          const prior = account.subscription;
+          if (
+            (prior &&
+              (prior.id !== command.membershipId ||
+                prior.revision >= command.revision)) ||
+            command.periodId < account.periodId ||
+            Date.parse(command.periodId) > Date.now()
+          )
+            throw Error("Stale or mismatched subscription");
+          if (prior && command.periodId === account.periodId) {
+            if (
+              account.periodAllowance !== command.allowance ||
+              account.periodEnd !== command.periodEnd ||
+              (prior.revoked && !command.revoked)
+            )
+              throw Error("Subscription period conflict");
+          } else {
+            if (!prior && (account.periodAllowance || account.reserved))
+              throw Error("Migrate existing allowance first");
+            if (
+              prior &&
+              !prior.revoked &&
+              account.periodEnd &&
+              command.periodId < account.periodEnd
+            )
+              throw Error("Overlapping subscription");
+            account.periodId = command.periodId;
+            account.periodEnd = command.periodEnd;
+            account.periodAllowance = command.allowance;
+            account.periodRemaining = 0;
+            account.consumed = 0;
+            if (!command.revoked && Date.parse(command.periodEnd) > Date.now())
+              grant(account, "periodRemaining", command.allowance);
+          }
+          account.subscription = {
+            id: command.membershipId,
+            revision: command.revision,
+            revoked: command.revoked,
+          };
+          break;
+        }
         case "period":
+          if (account.subscription) throw Error("Use subscription allowance");
           if (command.periodId < account.periodId)
             throw new Error("Credit period cannot move backwards");
           if (command.periodId === account.periodId) {
@@ -465,6 +548,7 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
           break;
         }
       }
+      expire(account);
       validateCreditAccount(account);
       const receipt: CreditReceipt = {
         command,

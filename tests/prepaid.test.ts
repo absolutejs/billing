@@ -748,3 +748,54 @@ test("inspect persisted operations without issuing credits or disclosing the acc
     (await inspectCreditReceipt(store, "absent", "grant-1", command)).outcome,
   ).toBe("unavailable");
 });
+
+test("subscription allowance expires even on release and fences delayed grants", async () => {
+  const id = "member";
+  await ledger.initialize(id, {
+    ...seed(12),
+    periodId: "2000-01-01T00:00:00.000Z",
+    promotionalRemaining: 3,
+  });
+  const cmd = {
+    kind: "subscription",
+    membershipId: "m",
+    revision: 1,
+    periodId: new Date(Date.now() - 10000).toISOString(),
+    periodEnd: new Date(Date.now() + 60000).toISOString(),
+    allowance: 20,
+    revoked: false,
+  } as const;
+  await ledger.execute(id, "1", cmd);
+  await ledger.execute(id, "2", {
+    kind: "reserve",
+    reservationId: "r",
+    credits: 4,
+  });
+  await ledger.execute(id, "3", { ...cmd, revision: 2 });
+  expect((await ledger.balance(id))?.periodRemaining).toBe(16);
+  await ledger.execute(id, "4", { ...cmd, revision: 3, revoked: true });
+  await ledger.execute(id, "5", { kind: "release", reservationId: "r" });
+  await ledger.execute(id, "1", cmd);
+  expect(availableCredits((await ledger.balance(id))!)).toBe(15);
+  await expect(ledger.execute(id, "6", cmd)).rejects.toThrow();
+  await expect(
+    ledger.execute(id, "7", { ...cmd, revision: 4 }),
+  ).rejects.toThrow();
+  const expired = {
+    ...cmd,
+    revision: 5,
+    periodId: new Date(Date.now() - 5000).toISOString(),
+    periodEnd: new Date(Date.now() - 1000).toISOString(),
+  };
+  await ledger.execute(id, "8", expired);
+  expect(availableCredits((await ledger.balance(id))!)).toBe(15);
+  expect(
+    availableCredits({
+      ...seed(12),
+      periodEnd: expired.periodEnd,
+      periodAllowance: 10,
+      periodRemaining: 10,
+      subscription: { id: "m", revision: 5, revoked: false },
+    }),
+  ).toBe(12);
+});

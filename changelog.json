@@ -6,6 +6,21 @@
 			"changes": [
 				{
 					"kind": "changed",
+					"summary": "Support revision-fenced expiring membership allowances",
+					"symbols": [
+						"SubscriptionAllowance",
+						"CreditAccount",
+						"CreditCommand"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.21.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "changed",
 					"summary": "Verify a persisted prepaid receipt using the ledger replay comparison and account validation without executing a command.",
 					"symbols": [
 						"inspectCreditReceipt",

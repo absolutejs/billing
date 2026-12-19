@@ -114,3 +114,7 @@ before recording extra usage and pass the optional per-event `chargeLimit` to
 `record`. Keep that headroom claimed until the child finishes. The limit may only
 narrow the persisted authorization. Save provider results before recording usage;
 an accounting outage must not force a second paid provider call.
+
+## Subscription allowances
+
+Use one initialized account per verified membership scope with zero initial allowance, an earlier UTC seed and no outstanding reservations. Pass Commerce subscription commands through ledger.execute with a stable operation ID per membership and revision. Never accept commands from clients. Use ledger.balance or availableCredits for current availability. Receipts are historical snapshots. Period credit expires at the exclusive end even without a webhook. Revocation discards unused period funds and blocks late releases from restoring them. Purchased and promotional balances retain their existing rules. Existing period commands keep their behavior on unmanaged accounts.
