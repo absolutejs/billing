@@ -6,6 +6,19 @@
 			"changes": [
 				{
 					"kind": "changed",
+					"summary": "Preserve spending and reservations when a paid upgrade increases the current allowance",
+					"symbols": [
+						"SubscriptionAllowance"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.22.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "changed",
 					"summary": "Support revision-fenced expiring membership allowances",
 					"symbols": [
 						"SubscriptionAllowance",

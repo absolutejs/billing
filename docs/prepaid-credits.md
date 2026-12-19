@@ -118,3 +118,7 @@ an accounting outage must not force a second paid provider call.
 ## Subscription allowances
 
 Use one initialized account per verified membership scope with zero initial allowance, an earlier UTC seed and no outstanding reservations. Pass Commerce subscription commands through ledger.execute with a stable operation ID per membership and revision. Never accept commands from clients. Use ledger.balance or availableCredits for current availability. Receipts are historical snapshots. Period credit expires at the exclusive end even without a webhook. Revocation discards unused period funds and blocks late releases from restoring them. Purchased and promotional balances retain their existing rules. Existing period commands keep their behavior on unmanaged accounts.
+
+### Paid plan changes
+
+Only a trusted server may set increasedFrom. Pass the prior period allowance and the new cumulative allowance from Commerce. The ledger checks the prior amount, preserves reservations and consumption and applies only the positive difference. A duplicate target cannot refill spent credit. Use ordinary subscription commands for renewal. Keep the same membership ID and account after a plan change.

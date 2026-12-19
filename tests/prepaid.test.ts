@@ -799,3 +799,56 @@ test("subscription allowance expires even on release and fences delayed grants",
     }),
   ).toBe(12);
 });
+
+test("verified upgrades grant only the delta while preserving reservations and spend", async () => {
+  const id = "upgrade";
+  await ledger.initialize(id, {
+    ...seed(30),
+    periodId: "2000-01-01T00:00:00.000Z",
+  });
+  const cmd = {
+    kind: "subscription",
+    membershipId: id,
+    revision: 1,
+    periodId: new Date(Date.now() - 10000).toISOString(),
+    periodEnd: new Date(Date.now() + 100000).toISOString(),
+    allowance: 100,
+    revoked: false,
+  } as const;
+  await ledger.execute(id, "old", cmd);
+  await ledger.execute(id, "d", { kind: "debit", credits: 20 });
+  await ledger.execute(id, "r", {
+    kind: "reserve",
+    reservationId: "hold",
+    credits: 30,
+  });
+  const next = { ...cmd, revision: 2, increasedFrom: 100, allowance: 125 };
+  await expect(
+    ledger.execute(id, "bad", { ...next, increasedFrom: 99 }),
+  ).rejects.toThrow();
+  await Promise.all([
+    ledger.execute(id, "new", next),
+    ledger.execute(id, "new", next),
+  ]);
+  await ledger.execute(id, "retry", { ...next, revision: 3 });
+  expect(await ledger.balance(id)).toMatchObject({
+    periodRemaining: 75,
+    reserved: 30,
+    consumed: 20,
+    purchasedRemaining: 30,
+  });
+  await ledger.execute(id, "done", {
+    kind: "settle",
+    reservationId: "hold",
+    credits: 10,
+  });
+  expect((await ledger.balance(id))?.periodRemaining).toBe(95);
+  await expect(
+    ledger.execute(id, "down", {
+      ...next,
+      revision: 4,
+      increasedFrom: 125,
+      allowance: 100,
+    }),
+  ).rejects.toThrow();
+});

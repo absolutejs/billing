@@ -47,6 +47,7 @@ export type SubscriptionAllowance = {
   periodId: string;
   periodEnd: string;
   allowance: number;
+  increasedFrom?: number;
   revoked: boolean;
 };
 export type CreditCommand =
@@ -250,6 +251,9 @@ const normalize = (command: CreditCommand): CreditCommand => {
         periodId: command.periodId,
         periodEnd: command.periodEnd,
         allowance: integer(command.allowance),
+        ...(command.increasedFrom === undefined
+          ? {}
+          : { increasedFrom: integer(command.increasedFrom) }),
         revoked: command.revoked,
       };
     case "period":
@@ -405,12 +409,29 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => ({
             throw Error("Stale or mismatched subscription");
           if (prior && command.periodId === account.periodId) {
             if (
-              account.periodAllowance !== command.allowance ||
+              (account.periodAllowance !== command.allowance &&
+                (command.increasedFrom !== account.periodAllowance ||
+                  command.allowance < account.periodAllowance)) ||
               account.periodEnd !== command.periodEnd ||
               (prior.revoked && !command.revoked)
             )
               throw Error("Subscription period conflict");
+            const increase = command.allowance - account.periodAllowance;
+            account.periodAllowance = command.allowance;
+            if (
+              increase &&
+              !command.revoked &&
+              Date.parse(command.periodEnd) > Date.now()
+            )
+              grant(account, "periodRemaining", increase);
           } else {
+            if (
+              command.increasedFrom !== undefined &&
+              command.increasedFrom !== 0 &&
+              !command.revoked &&
+              Date.parse(command.periodEnd) > Date.now()
+            )
+              throw Error("Missing previous subscription allowance");
             if (!prior && (account.periodAllowance || account.reserved))
               throw Error("Migrate existing allowance first");
             if (
