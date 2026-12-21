@@ -105,6 +105,12 @@ import {
   createProviderBudget,
   providerBudgetPostgresSchemaSql,
 } from "../src/providerBudget";
+import {
+  spendSchemaSql,
+  withSpendRun,
+  spendCall,
+  type SpendPolicy,
+} from "../src/spend";
 import { createCreditReconciliation } from "../src/prepaidPostgres";
 (databaseUrl ? test : test.skip)(
   "competing connections share one policy and one customer event, migration stops on duplicates",
@@ -150,6 +156,51 @@ import { createCreditReconciliation } from "../src/prepaidPostgres";
         micros: 18n,
         requests: 3n,
       });
+      await sql.unsafe(spendSchemaSql(n));
+      const host: SpendPolicy = {
+        client,
+        schema: n,
+        scope: "org",
+        period: "hour",
+        runId: "run",
+        authorizationId: "grant",
+        maxMicros: 10,
+        maxRequests: 2,
+        approve: async () => ({
+          maximumMicros: 6,
+          enforced: true,
+          requestDigest: "verified",
+        }),
+        lookup: async (p) => ({
+          ...p,
+          outcome: "fulfilled",
+          actualMicros: 6,
+          evidence: "receipt",
+        }),
+      };
+      await b().configure({
+        ...scope,
+        period: "hour",
+        maxMicros: 100,
+        maxRequests: 10,
+      });
+      let sent = 0;
+      await withSpendRun(host, async () => {
+        const results = await Promise.allSettled(
+          Array.from({ length: 6 }, () =>
+            spendCall(
+              { kind: "text", route: "trusted", input: null },
+              async () => ++sent,
+            ),
+          ),
+        );
+        expect(results.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+      });
+      expect(sent).toBe(1);
+      expect((await b().inspect(host)).micros).toBe(6n);
+      await expect(withSpendRun(host, async () => ++sent)).rejects.toThrow(
+        "denied",
+      );
       const w = () => createPostgresCreditWork(client, n);
       const ledger = createCreditAccountLedger(
         createPostgresCreditAccountStore(client, n),
@@ -189,6 +240,7 @@ import { createCreditReconciliation } from "../src/prepaidPostgres";
         2,
       );
     } finally {
+      await sql.unsafe("DROP SCHEMA IF EXISTS " + n + "_runs CASCADE");
       await sql.unsafe("DROP SCHEMA IF EXISTS " + n + " CASCADE");
       await sql.end();
     }

@@ -236,3 +236,5 @@ process: each instance reports what it saw itself.
 ## Verifying a prepaid operation
 
 Use `inspectCreditReceipt(store, accountId, operationId, expectedCommand)` from `@absolutejs/billing/prepaid`. It reads the operation under the ledger's account lock, checks both account snapshots and uses the same command comparison as a retry. Save the result as JSON and run `absolute-doctor --billing --evidence receipt.json` within one minute with Doctor 0.22. The report omits account IDs, amounts and errors. A match confirms a recorded credit operation. Verify the upstream payment separately.
+
+See [mandatory AI and Voice spending](docs/spend.md) for per-run authorization and recovery.

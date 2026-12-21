@@ -74,3 +74,195 @@ test("overruns freeze pending review without erasing costs", async () => {
   await b.settle(next, "fulfilled", 0);
   expect(await b.reserve({ ...next, id: "c" })).toBe(false);
 });
+import {
+  withSpendRun,
+  spendSchemaSql,
+  spendCall,
+  spendStream,
+  spendSession,
+  withZeroCostSpend,
+  currentSpendPermit,
+  reviewSpendRun,
+  paidTool,
+  type SpendPolicy,
+  type SpendPermit,
+} from "../src/spend";
+const action = { kind: "text" as const, route: "model", input: { model: "m" } };
+const runtime = (id: string): SpendPolicy => ({
+  client,
+  runId: id,
+  authorizationId: "grant-" + id,
+  scope: "shared",
+  period: "month",
+  maxMicros: 10,
+  maxRequests: 4,
+  approve: async () => ({
+    maximumMicros: 6,
+    requestDigest: "trusted-hash",
+    enforced: true,
+  }),
+  lookup: async (p) => ({
+    ...p,
+    outcome: "fulfilled",
+    actualMicros: 4,
+    evidence: "receipt",
+  }),
+});
+beforeAll(async () => {
+  await db.exec(spendSchemaSql());
+  await createProviderBudget(client, "billing_spend").configure({
+    scope: "shared",
+    period: "month",
+    maxMicros: 1000,
+    maxRequests: 100,
+  });
+});
+test("no ambient permission and explicit zero-cost isolation", async () => {
+  await expect(spendCall(action, async () => 1)).rejects.toThrow("policy");
+  await withZeroCostSpend(
+    { kind: "synthetic", maxMicros: 0, allow: (a) => a.route === "model" },
+    async () => {
+      expect(await spendCall(action, async () => 2)).toBe(2);
+      await expect(paidTool("paid", async () => 3)(null)).rejects.toThrow(
+        "denied",
+      );
+    },
+  );
+});
+test("attempts, tools and retries share a cap, approval cannot reopen", async () => {
+  const p = runtime("one");
+  let sends = 0;
+  const send = async () => {
+    expect(currentSpendPermit()?.runId).toBe("one");
+    return ++sends;
+  };
+  await withSpendRun(p, async () => {
+    await spendCall(action, send);
+    await paidTool("lookup", send)(null);
+    await expect(spendCall(action, send)).rejects.toThrow("denied");
+  });
+  expect(sends).toBe(2);
+  await expect(withSpendRun({ ...p, runId: "other" }, send)).rejects.toThrow(
+    "denied",
+  );
+});
+test("error without independent evidence fences whole run until reviewed", async () => {
+  const p = runtime("lost");
+  let saved!: SpendPermit;
+  p.lookup = async (permit) => {
+    saved = permit;
+    throw Error("private");
+  };
+  await expect(
+    withSpendRun(p, async () => {
+      await expect(
+        spendCall(action, async () => {
+          throw Error("timeout");
+        }),
+      ).rejects.toThrow("review");
+      await expect(spendCall(action, async () => 1)).rejects.toThrow("closed");
+    }),
+  ).rejects.toThrow("review");
+  const b = createProviderBudget(client, "billing_spend_runs");
+  expect((await b.inspect({ scope: "lost", period: "month" })).micros).toBe(6n);
+  await expect(reviewSpendRun(client, "lost", proof, [])).rejects.toThrow();
+  await reviewSpendRun(client, "lost", proof, [
+    { ...saved, outcome: "fulfilled", actualMicros: 2, evidence: "receipt" },
+  ]);
+  expect((await b.inspect({ scope: "lost", period: "month" })).micros).toBe(2n);
+  await expect(withSpendRun(p, async () => 1)).rejects.toThrow("denied");
+});
+test("settle before terminal output, reject early exit without evidence", async () => {
+  let lookups = 0;
+  const p = runtime("stream");
+  p.lookup = async (permit) => {
+    lookups++;
+    return {
+      ...permit,
+      outcome: "fulfilled",
+      actualMicros: 2,
+      evidence: "receipt",
+    };
+  };
+  await withSpendRun(p, async () => {
+    for await (const x of spendStream(
+      action,
+      async function* () {
+        yield 1;
+        yield 2;
+      },
+      (x) => x === 2,
+    ))
+      expect(lookups).toBe(x - 1);
+  });
+  await expect(
+    withSpendRun(
+      {
+        ...runtime("cancel"),
+        lookup: async () => {
+          throw Error();
+        },
+      },
+      async () => {
+        for await (const _ of spendStream(
+          action,
+          async function* () {
+            yield 1;
+          },
+          () => false,
+        ))
+          break;
+      },
+    ),
+  ).rejects.toThrow("review");
+});
+test("session holds through close, lost close leaves an audited pending row", async () => {
+  let n = 0;
+  const open = () =>
+    spendSession({ ...action, kind: "voice" }, () => ({
+      close: async () => {
+        n++;
+      },
+      send: async () => 1,
+    }));
+  await withSpendRun(runtime("voice"), async () => {
+    const session = await open();
+    await session.send();
+    await session.close();
+    await session.close();
+    expect(() => session.send()).toThrow("closed");
+  });
+  expect(n).toBe(1);
+  await expect(withSpendRun(runtime("crash"), async()=>open())).rejects.toThrow("review");
+  expect(
+    (
+      await createProviderBudget(client, "billing_spend_runs").inspect({
+        scope: "crash",
+        period: "month",
+      })
+    ).pending,
+  ).toBe(1n);
+});
+test("only confirmed rejection can surface the provider failure for retry", async () => {
+  const p = runtime("retry");
+  p.lookup = async (x) => ({
+    ...x,
+    outcome: "rejected",
+    actualMicros: 0,
+    evidence: "proof",
+  });
+  await withSpendRun(p, async () => {
+    await expect(
+      spendCall(action, async () => {
+        throw Error("transient");
+      }),
+    ).rejects.toThrow("transient");
+  });
+  await withSpendRun(runtime("charged"), async () => {
+    await expect(
+      spendCall(action, async () => {
+        throw Error("transient");
+      }),
+    ).rejects.toThrow("charged");
+  });
+});
