@@ -395,12 +395,13 @@ test("deferred reservation survives handoff, restart and unknown outcome with im
   await work.record("deferred", "job", "event", 10, "usage");
   await work.record("deferred", "job", "second", 50, "more");
   expect(
-    await restarted.finishDeferred(
+    await restarted.resolveDeferred(
       "deferred",
       "job",
       binding,
       "succeeded",
       "saved result",
+      review(40, 20),
     ),
   ).toMatchObject({ charged: 40, absorbed: 20, status: "completed" });
   await restarted.finishDeferred(
@@ -408,7 +409,7 @@ test("deferred reservation survives handoff, restart and unknown outcome with im
     "job",
     binding,
     "succeeded",
-    "duplicate",
+    "saved result",
   );
   expect(await ledger.balance("deferred")).toMatchObject({
     reserved: 0,
@@ -477,12 +478,13 @@ test("bound checkpoint CAS survives restart without changing the credit reservat
   );
   expect((await ledger.balance("checkpoints"))?.reserved).toBe(20);
   expect((await work.get("checkpoints", "job"))?.charged).toBe(7);
-  await work.finishDeferred(
+  await work.resolveDeferred(
     "checkpoints",
     "job",
     binding,
     "succeeded",
     "result",
+    review(7, 0),
   );
   await expect(
     work.checkpointDeferred("checkpoints", "job", binding, 2, "late writer"),
@@ -572,7 +574,14 @@ test("run-only promotional funding never becomes spendable, including release, r
   );
   expect(pending.status).toBe("running");
   expect((await ledger.balance("sponsored"))!.reserved).toBe(100);
-  await work.finishDeferred("sponsored", "job", binding, "succeeded", "ready");
+  await work.resolveDeferred(
+    "sponsored",
+    "job",
+    binding,
+    "succeeded",
+    "ready",
+    review(7, 0),
+  );
   await work.finishDeferred("sponsored", "job", binding, "succeeded", "ready");
   const balance = (await ledger.balance("sponsored"))!;
   expect(balance).toMatchObject({
@@ -851,4 +860,144 @@ test("verified upgrades grant only the delta while preserving reservations and s
       allowance: 100,
     }),
   ).rejects.toThrow();
+});
+
+function review(charged: number, absorbed: number) {
+  return {
+    actor: "operator",
+    reason: "provider confirmed",
+    evidence: "receipt",
+    charged,
+    absorbed,
+  };
+}
+import { createCreditReconciliation } from "../src/prepaidPostgres";
+import {
+  createPostgresCreditWork as worker,
+  creditWorkPostgresSchemaSql as workSchema,
+} from "../src/creditWork";
+test("reviewed opening, replay and drift detection preserve originals", async () => {
+  const a = "opening",
+    audit = createCreditReconciliation(client);
+  await ledger.initialize(a, seed());
+  await db.query(
+    "UPDATE billing_credits.accounts SET opening=NULL WHERE account_id=$1",
+    [a],
+  );
+  expect((await audit.reconcile(a)).status).toBe("opening-required");
+  const reserve = () =>
+    ledger.execute(a, "hold", {
+      kind: "reserve",
+      credits: 12,
+      reservationId: "r",
+    });
+  await expect(reserve()).rejects.toThrow("opening");
+  await expect(
+    audit.reviewOpening(
+      a,
+      { account: seed(9), reservations: [] },
+      review(0, 0),
+    ),
+  ).rejects.toThrow("mismatch");
+  await audit.reviewOpening(
+    a,
+    { account: seed(), reservations: [] },
+    review(0, 0),
+  );
+  await reserve();
+  await reserve();
+  await ledger.execute(a, "end", {
+    kind: "settle",
+    credits: 3,
+    reservationId: "r",
+  });
+  expect(await audit.reconcile(a)).toEqual({ status: "matched", checked: 2 });
+  await db.query(
+    "UPDATE billing_credits.accounts SET state=initial_state WHERE account_id=$1",
+    [a],
+  );
+  expect(await audit.reconcile(a)).toMatchObject({
+    status: "drift",
+    reason: "balance",
+  });
+  expect((await ledger.balance(a))?.purchasedRemaining).toBe(100);
+  await db.query(
+    "DELETE FROM billing_credits.operations WHERE account_id=$1 AND revision=1",
+    [a],
+  );
+  expect(await audit.reconcile(a)).toMatchObject({
+    status: "drift",
+    reason: "sequence",
+  });
+});
+test("revoked hold does not repay reversal debt and replay uses original effective time", async () => {
+  const a = "expired",
+    start = new Date(Date.now() - 5000).toISOString(),
+    end = new Date(Date.now() + 60000).toISOString();
+  await ledger.initialize(a, {
+    ...seed(0),
+    periodId: "2000-01-01T00:00:00.000Z",
+  });
+  const sub = {
+    kind: "subscription" as const,
+    membershipId: "m",
+    periodId: start,
+    periodEnd: end,
+    allowance: 10,
+    revoked: false,
+    revision: 1,
+  };
+  await ledger.execute(a, "subscription", sub);
+  await ledger.execute(a, "hold", {
+    kind: "reserve",
+    credits: 10,
+    reservationId: "r",
+  });
+  await ledger.execute(a, "reverse", {
+    kind: "reverse",
+    bucket: "purchased",
+    credits: 10,
+  });
+  await ledger.execute(a, "cancel", { ...sub, revoked: true, revision: 2 });
+  await ledger.execute(a, "release", { kind: "release", reservationId: "r" });
+  expect((await ledger.balance(a))?.debt).toBe(10);
+  expect(await createCreditReconciliation(client).reconcile(a)).toEqual({
+    status: "matched",
+    checked: 5,
+  });
+});
+test("account events, limits, reviewed totals and terminal outcomes are immutable", async () => {
+  const a = "fenced",
+    w = worker(client),
+    binding = { effectId: "e", authorizationId: "approval" };
+  await db.exec(workSchema());
+  await ledger.initialize(a, seed());
+  for (const id of ["one", "two"]) await w.begin(a, id, "digest", 20);
+  await w.handoff(a, "one", binding);
+  await w.record(a, "one", "event", 6, "digest", 4);
+  await expect(w.record(a, "two", "event", 6, "digest", 4)).rejects.toThrow(
+    "different",
+  );
+  await expect(w.record(a, "one", "event", 6, "digest", 5)).rejects.toThrow(
+    "different",
+  );
+  await w.finishDeferred(a, "one", binding, "unknown", "lost");
+  await expect(
+    w.finishDeferred(a, "one", binding, "failed", "result"),
+  ).rejects.toThrow("review");
+  await expect(
+    w.resolveDeferred(a, "one", binding, "failed", "result", review(4, 0)),
+  ).rejects.toThrow("totals");
+  expect((await ledger.balance(a))?.reserved).toBe(40);
+  const resolve = () =>
+    w.resolveDeferred(a, "one", binding, "failed", "result", review(4, 2));
+  await resolve();
+  await resolve();
+  await expect(
+    w.finishDeferred(a, "one", binding, "succeeded", "result"),
+  ).rejects.toThrow("Conflicting");
+  expect((await ledger.balance(a))?.reserved).toBe(20);
+  expect((await createCreditReconciliation(client).reconcile(a)).status).toBe(
+    "matched",
+  );
 });

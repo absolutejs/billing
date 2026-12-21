@@ -44,7 +44,10 @@ import {
   creditAccountPostgresSchemaSql,
   type CreditSqlClient,
 } from "../src/prepaidPostgres";
-import { createProviderBudget } from "../src/providerBudget";
+import {
+  createProviderBudget,
+  providerBudgetPostgresSchemaSql,
+} from "../src/providerBudget";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -112,7 +115,7 @@ const times = async (count: number, step: () => unknown) => {
 beforeAll(async () => {
   await db.exec(
     `${creditAccountPostgresSchemaSql()}${creditWorkPostgresSchemaSql()}${checkoutHandoffPostgresSchemaSql()}
-     CREATE TABLE provider_request_budget (id text primary key, scope text not null, period text not null, reserved_micros bigint not null, actual_micros bigint, status text not null)`,
+     ${providerBudgetPostgresSchemaSql()}`,
   );
 });
 afterAll(() => db.close());
@@ -379,7 +382,13 @@ describe("paid work", () => {
     });
     expect(unreadable.status).toBe("warn");
     expect(unreadable.message).not.toContain("secret");
-    await work.finishDeferred(id, "lost", binding, "failed", "no");
+    await work.resolveDeferred(id, "lost", binding, "failed", "no", {
+      actor: "operator",
+      reason: "no effect",
+      evidence: "case",
+      charged: 0,
+      absorbed: 0,
+    });
     await work.finish(id, "crashed", "no", true);
     expect(await status("billing_held_credits", { work })).toBe("pass");
   });
@@ -555,12 +564,14 @@ describe("providers", () => {
     maxMicros: 1_000,
     maxRequests,
     period: "day",
-    reserveMicros: 1,
+    maximumMicros: 1,
+    requestDigest: "digest",
     scope,
   });
 
   test("warn when the budget refuses requests, fail when it can't be read", async () => {
     const budget = createProviderBudget(client);
+    await budget.configure(request("h0", "h"));
     expect(await budget.reserve(request("h0", "h"))).toBe(true);
     // The same request again is not a refusal.
     expect(await budget.reserve(request("h0", "h"))).toBe(false);
@@ -579,11 +590,18 @@ describe("providers", () => {
   test("warn when requests cost more than was set aside", async () => {
     const budget = createProviderBudget(client);
     for (let index = 0; index < 20; index += 1) {
+      await budget.configure(request("e", "e", 100));
       await budget.reserve(request(`e${index}`, "e", 100));
-      await budget.settle(`e${index}`, "fulfilled", index < 3 ? 2 : 1);
+    }
+    for (let index = 0; index < 20; index++) {
+      await budget.settle(
+        request(`e${index}`, "e"),
+        "fulfilled",
+        index < 3 ? 2 : 1,
+      );
     }
     // Settling again changes nothing.
-    await budget.settle("e0", "fulfilled", 2);
+    await budget.settle(request("e0", "e"), "fulfilled", 2);
     const result = await run("billing_provider_estimates");
     expect(result.status).toBe("warn");
     expect(result.observed).toMatchObject({ failed: 3, total: 20 });

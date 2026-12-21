@@ -89,7 +89,11 @@ export type CreditTransaction = {
   account: CreditAccount;
   receipt: (operationId: string) => Promise<CreditReceipt | null>;
   reservation: (id: string) => Promise<CreditReservation | null>;
-  save: (operationId: string, receipt: CreditReceipt) => Promise<void>;
+  save: (
+    operationId: string,
+    receipt: CreditReceipt,
+    observedAt?: number,
+  ) => Promise<void>;
 };
 export type CreditAccountStore = {
   /** Persist seed once. Never overwrite an existing account. */
@@ -116,12 +120,22 @@ const periodIdentity = (value: string) => {
   return value;
 };
 const identity = (value: string) => {
-  if (!value || value.length > 256)
+  if (typeof value !== "string" || !value.trim() || value.length > 256)
     throw new Error("Credit identity is invalid");
   return value;
 };
 export const validateCreditAccount = (account: CreditAccount) => {
   periodIdentity(account.periodId);
+  if (account.subscription !== undefined) {
+    if (
+      !account.subscription ||
+      !account.periodEnd ||
+      typeof account.subscription.revoked !== "boolean" ||
+      !integer(account.subscription.revision)
+    )
+      throw Error("Invalid subscription state");
+    identity(account.subscription.id);
+  }
   if (
     account.periodEnd !== null &&
     periodIdentity(account.periodEnd) <= account.periodId
@@ -145,20 +159,22 @@ export const validateCreditAccount = (account: CreditAccount) => {
   if (account.periodRemaining > account.periodAllowance)
     throw new Error("Period balance exceeds its allowance");
 };
-function expire(account: CreditAccount) {
+function expire(account: CreditAccount, at = Date.now()) {
   if (
     account.subscription &&
     (account.subscription.revoked ||
       !account.periodEnd ||
-      Date.now() >= Date.parse(account.periodEnd))
+      at >= Date.parse(account.periodEnd))
   )
     account.periodRemaining = 0;
   return account;
 }
 export const availableCredits = (account: CreditAccount) =>
+  availableAt(account, Date.now());
+const availableAt = (account: CreditAccount, at: number) =>
   Math.max(
     0,
-    expire({ ...account }).periodRemaining +
+    expire({ ...account }, at).periodRemaining +
       account.purchasedRemaining +
       account.promotionalRemaining -
       account.debt,
@@ -376,7 +392,8 @@ const watchStore = (store: CreditAccountStore): CreditAccountStore => {
               account: tx.account,
               receipt: (id) => observe(() => tx.receipt(id)),
               reservation: (id) => observe(() => tx.reservation(id)),
-              save: (id, receipt) => observe(() => tx.save(id, receipt)),
+              save: (id, receipt, at) =>
+                observe(() => tx.save(id, receipt, at)),
             }),
           ),
         ),
@@ -423,213 +440,9 @@ export const createCreditAccountLedger = (store: CreditAccountStore) => {
           throw new Error("Credit operation ID reused with different input");
         return previous;
       }
-      const account = expire({ ...tx.account });
-      validateCreditAccount(account);
-      let reservation: CreditReservation | undefined;
-      switch (command.kind) {
-        case "grant":
-          grant(
-            account,
-            command.bucket === "purchased"
-              ? "purchasedRemaining"
-              : "promotionalRemaining",
-            command.credits,
-          );
-          break;
-        case "reverse": {
-          const key =
-            command.bucket === "purchased"
-              ? "purchasedRemaining"
-              : "promotionalRemaining";
-          const covered = Math.min(account[key], command.credits);
-          account[key] -= covered;
-          account.debt += command.credits - covered;
-          break;
-        }
-        case "subscription": {
-          const prior = account.subscription;
-          if (
-            (prior &&
-              (prior.id !== command.membershipId ||
-                prior.revision >= command.revision)) ||
-            command.periodId < account.periodId ||
-            Date.parse(command.periodId) > Date.now()
-          )
-            throw prior &&
-              prior.id === command.membershipId &&
-              prior.revision >= command.revision
-              ? new StaleSubscriptionError("Stale or mismatched subscription")
-              : Error("Stale or mismatched subscription");
-          if (prior && command.periodId === account.periodId) {
-            if (
-              (account.periodAllowance !== command.allowance &&
-                (command.increasedFrom !== account.periodAllowance ||
-                  command.allowance < account.periodAllowance)) ||
-              account.periodEnd !== command.periodEnd ||
-              (prior.revoked && !command.revoked)
-            )
-              throw Error("Subscription period conflict");
-            const increase = command.allowance - account.periodAllowance;
-            account.periodAllowance = command.allowance;
-            if (
-              increase &&
-              !command.revoked &&
-              Date.parse(command.periodEnd) > Date.now()
-            )
-              grant(account, "periodRemaining", increase);
-          } else {
-            if (
-              command.increasedFrom !== undefined &&
-              command.increasedFrom !== 0 &&
-              !command.revoked &&
-              Date.parse(command.periodEnd) > Date.now()
-            )
-              throw Error("Missing previous subscription allowance");
-            if (!prior && (account.periodAllowance || account.reserved))
-              throw Error("Migrate existing allowance first");
-            if (
-              prior &&
-              !prior.revoked &&
-              account.periodEnd &&
-              command.periodId < account.periodEnd
-            )
-              throw Error("Overlapping subscription");
-            account.periodId = command.periodId;
-            account.periodEnd = command.periodEnd;
-            account.periodAllowance = command.allowance;
-            account.periodRemaining = 0;
-            account.consumed = 0;
-            if (!command.revoked && Date.parse(command.periodEnd) > Date.now())
-              grant(account, "periodRemaining", command.allowance);
-          }
-          account.subscription = {
-            id: command.membershipId,
-            revision: command.revision,
-            revoked: command.revoked,
-          };
-          break;
-        }
-        case "period":
-          if (account.subscription) throw Error("Use subscription allowance");
-          if (command.periodId < account.periodId)
-            throw new Error("Credit period cannot move backwards");
-          if (command.periodId === account.periodId) {
-            // Upgrades add only the increase. Downgrades take effect next period.
-            const increase = Math.max(
-              0,
-              command.allowance - account.periodAllowance,
-            );
-            if (account.periodEnd === null)
-              account.periodEnd = command.periodEnd;
-            account.periodAllowance += increase;
-            grant(account, "periodRemaining", increase);
-          } else {
-            account.periodId = command.periodId;
-            account.periodEnd = command.periodEnd;
-            account.periodAllowance = command.allowance;
-            account.periodRemaining = 0;
-            account.consumed = 0;
-            grant(account, "periodRemaining", command.allowance);
-          }
-          break;
-        case "debit": {
-          if (!command.allowDebt && availableCredits(account) < command.credits)
-            throw new CreditError(
-              "insufficient_credits",
-              "Insufficient credits",
-              {
-                required: command.credits,
-                available: availableCredits(account),
-              },
-            );
-          const used = allocationTotal(take(account, command.credits));
-          account.debt += command.credits - used;
-          account.consumed += command.credits;
-          break;
-        }
-        case "reserve_promotional":
-          if (command.credits === 0)
-            throw new Error("Reservation must be positive");
-          if (await tx.reservation(command.reservationId))
-            throw new Error("Credit reservation already exists");
-          reservation = {
-            id: command.reservationId,
-            periodId: account.periodId,
-            allocation: {
-              period: 0,
-              purchased: 0,
-              promotional: command.credits,
-            },
-            promotionalSponsor: command.actorId,
-            status: "reserved",
-            charged: null,
-          };
-          account.reserved += command.credits;
-          break;
-        case "reserve":
-          if (command.credits === 0)
-            throw new Error("Reservation must be positive");
-          if (await tx.reservation(command.reservationId))
-            throw new Error("Credit reservation already exists");
-          if (availableCredits(account) < command.credits)
-            throw new CreditError(
-              "insufficient_credits",
-              "Insufficient credits",
-              {
-                required: command.credits,
-                available: availableCredits(account),
-              },
-            );
-          reservation = {
-            id: command.reservationId,
-            periodId: account.periodId,
-            allocation: take(account, command.credits),
-            status: "reserved",
-            charged: null,
-          };
-          account.reserved += command.credits;
-          break;
-        case "settle":
-        case "release": {
-          const held = await tx.reservation(command.reservationId);
-          if (!held || held.status !== "reserved")
-            throw new Error("Credit reservation is not active");
-          const total = allocationTotal(held.allocation);
-          const charged = command.kind === "settle" ? command.credits : 0;
-          if (charged > total)
-            throw new Error("Charge exceeds reserved credits");
-          let refund = total - charged;
-          for (const [bucket, key] of [
-            ["purchased", "purchasedRemaining"],
-            ["promotional", "promotionalRemaining"],
-            ["period", "periodRemaining"],
-          ] as const) {
-            const restored = Math.min(held.allocation[bucket], refund);
-            refund -= restored;
-            if (
-              !held.promotionalSponsor &&
-              (bucket !== "period" || held.periodId === account.periodId)
-            )
-              grant(account, key, restored);
-          }
-          account.reserved -= total;
-          if (held.periodId === account.periodId) account.consumed += charged;
-          reservation = {
-            ...held,
-            status: command.kind === "settle" ? "settled" : "released",
-            charged,
-          };
-          break;
-        }
-      }
-      expire(account);
-      validateCreditAccount(account);
-      const receipt: CreditReceipt = {
-        command,
-        account,
-        ...(reservation ? { reservation } : {}),
-      };
-      await tx.save(operationId, receipt);
+      const at = Date.now();
+      const receipt = await replayCreditCommand(tx, command, at);
+      await tx.save(operationId, receipt, at);
       return receipt;
     });
   };
@@ -685,3 +498,210 @@ export const creditEntitlements = (input: {
         : ("free" as const),
   };
 };
+
+/** Recompute one historical transition without writing to storage. */
+export async function replayCreditCommand(
+  tx: Pick<CreditTransaction, "account" | "reservation">,
+  input: CreditCommand,
+  at: number,
+): Promise<CreditReceipt> {
+  integer(at);
+  const command = normalize(input);
+  const account = expire({ ...tx.account }, at);
+  validateCreditAccount(account);
+  let reservation: CreditReservation | undefined;
+  switch (command.kind) {
+    case "grant":
+      grant(
+        account,
+        command.bucket === "purchased"
+          ? "purchasedRemaining"
+          : "promotionalRemaining",
+        command.credits,
+      );
+      break;
+    case "reverse": {
+      const key =
+        command.bucket === "purchased"
+          ? "purchasedRemaining"
+          : "promotionalRemaining";
+      const covered = Math.min(account[key], command.credits);
+      account[key] -= covered;
+      account.debt += command.credits - covered;
+      break;
+    }
+    case "subscription": {
+      const prior = account.subscription;
+      if (
+        (prior &&
+          (prior.id !== command.membershipId ||
+            prior.revision >= command.revision)) ||
+        command.periodId < account.periodId ||
+        Date.parse(command.periodId) > at
+      )
+        throw prior &&
+          prior.id === command.membershipId &&
+          prior.revision >= command.revision
+          ? new StaleSubscriptionError("Stale or mismatched subscription")
+          : Error("Stale or mismatched subscription");
+      if (prior && command.periodId === account.periodId) {
+        if (
+          (account.periodAllowance !== command.allowance &&
+            (command.increasedFrom !== account.periodAllowance ||
+              command.allowance < account.periodAllowance)) ||
+          account.periodEnd !== command.periodEnd ||
+          (prior.revoked && !command.revoked)
+        )
+          throw Error("Subscription period conflict");
+        const increase = command.allowance - account.periodAllowance;
+        account.periodAllowance = command.allowance;
+        if (increase && !command.revoked && Date.parse(command.periodEnd) > at)
+          grant(account, "periodRemaining", increase);
+      } else {
+        if (
+          command.increasedFrom !== undefined &&
+          command.increasedFrom !== 0 &&
+          !command.revoked &&
+          Date.parse(command.periodEnd) > at
+        )
+          throw Error("Missing previous subscription allowance");
+        if (!prior && (account.periodAllowance || account.reserved))
+          throw Error("Migrate existing allowance first");
+        if (
+          prior &&
+          !prior.revoked &&
+          account.periodEnd &&
+          command.periodId < account.periodEnd
+        )
+          throw Error("Overlapping subscription");
+        account.periodId = command.periodId;
+        account.periodEnd = command.periodEnd;
+        account.periodAllowance = command.allowance;
+        account.periodRemaining = 0;
+        account.consumed = 0;
+        if (!command.revoked && Date.parse(command.periodEnd) > at)
+          grant(account, "periodRemaining", command.allowance);
+      }
+      account.subscription = {
+        id: command.membershipId,
+        revision: command.revision,
+        revoked: command.revoked,
+      };
+      break;
+    }
+    case "period":
+      if (account.subscription) throw Error("Use subscription allowance");
+      if (command.periodId < account.periodId)
+        throw new Error("Credit period cannot move backwards");
+      if (command.periodId === account.periodId) {
+        // Upgrades add only the increase. Downgrades take effect next period.
+        const increase = Math.max(
+          0,
+          command.allowance - account.periodAllowance,
+        );
+        if (account.periodEnd === null) account.periodEnd = command.periodEnd;
+        account.periodAllowance += increase;
+        grant(account, "periodRemaining", increase);
+      } else {
+        account.periodId = command.periodId;
+        account.periodEnd = command.periodEnd;
+        account.periodAllowance = command.allowance;
+        account.periodRemaining = 0;
+        account.consumed = 0;
+        grant(account, "periodRemaining", command.allowance);
+      }
+      break;
+    case "debit": {
+      if (!command.allowDebt && availableAt(account, at) < command.credits)
+        throw new CreditError("insufficient_credits", "Insufficient credits", {
+          required: command.credits,
+          available: availableAt(account, at),
+        });
+      const used = allocationTotal(take(account, command.credits));
+      account.debt += command.credits - used;
+      account.consumed += command.credits;
+      break;
+    }
+    case "reserve_promotional":
+      if (command.credits === 0)
+        throw new Error("Reservation must be positive");
+      if (await tx.reservation(command.reservationId))
+        throw new Error("Credit reservation already exists");
+      reservation = {
+        id: command.reservationId,
+        periodId: account.periodId,
+        allocation: {
+          period: 0,
+          purchased: 0,
+          promotional: command.credits,
+        },
+        promotionalSponsor: command.actorId,
+        status: "reserved",
+        charged: null,
+      };
+      account.reserved += command.credits;
+      break;
+    case "reserve":
+      if (command.credits === 0)
+        throw new Error("Reservation must be positive");
+      if (await tx.reservation(command.reservationId))
+        throw new Error("Credit reservation already exists");
+      if (availableAt(account, at) < command.credits)
+        throw new CreditError("insufficient_credits", "Insufficient credits", {
+          required: command.credits,
+          available: availableAt(account, at),
+        });
+      reservation = {
+        id: command.reservationId,
+        periodId: account.periodId,
+        allocation: take(account, command.credits),
+        status: "reserved",
+        charged: null,
+      };
+      account.reserved += command.credits;
+      break;
+    case "settle":
+    case "release": {
+      const held = await tx.reservation(command.reservationId);
+      if (!held || held.status !== "reserved")
+        throw new Error("Credit reservation is not active");
+      const total = allocationTotal(held.allocation);
+      const charged = command.kind === "settle" ? command.credits : 0;
+      if (charged > total) throw new Error("Charge exceeds reserved credits");
+      let refund = total - charged;
+      for (const [bucket, key] of [
+        ["purchased", "purchasedRemaining"],
+        ["promotional", "promotionalRemaining"],
+        ["period", "periodRemaining"],
+      ] as const) {
+        const restored = Math.min(held.allocation[bucket], refund);
+        refund -= restored;
+        if (
+          !held.promotionalSponsor &&
+          (bucket !== "period" ||
+            (held.periodId === account.periodId &&
+              (!account.subscription ||
+                (!account.subscription.revoked &&
+                  at < Date.parse(account.periodEnd!)))))
+        )
+          grant(account, key, restored);
+      }
+      account.reserved -= total;
+      if (held.periodId === account.periodId) account.consumed += charged;
+      reservation = {
+        ...held,
+        status: command.kind === "settle" ? "settled" : "released",
+        charged,
+      };
+      break;
+    }
+  }
+  expire(account, at);
+  validateCreditAccount(account);
+  const receipt: CreditReceipt = {
+    command,
+    account,
+    ...(reservation ? { reservation } : {}),
+  };
+  return receipt;
+}

@@ -58,7 +58,12 @@ export const createPaidWorkPolicy = <W extends PaidWorkContext>(
     return () =>
       deferredRequester.run(deferred, () =>
         background.run(automatic, () =>
-          requester.run(actor, () => withCreditWork(work, run)),
+          requester.run(actor, () =>
+            withCreditWork(work, async () => {
+              requirePaidWorkOwner(userSub);
+              return run();
+            }),
+          ),
         ),
       );
   };
@@ -105,7 +110,11 @@ export const createPaidWorkPolicy = <W extends PaidWorkContext>(
       work?.userSub ?? deferred?.userSub ?? actor?.userSub ?? userSub;
     if (!owner?.trim())
       throw lostApproval("Paid work requires an attributed payer");
-    if (work && userSub && userSub !== work.userSub)
+    if (
+      (userSub != null && userSub !== owner) ||
+      (actor && actor.userSub !== owner) ||
+      (deferred && deferred.userSub !== owner)
+    )
       throw lostApproval("Paid work payer does not match its approval");
     if (actor?.readOnly)
       throw new PaidWorkApprovalError(

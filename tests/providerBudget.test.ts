@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
-import { createProviderBudget } from "../src/providerBudget";
+import {
+  createProviderBudget,
+  providerBudgetPostgresSchemaSql,
+} from "../src/providerBudget";
 import type { CreditSqlClient } from "../src/prepaidPostgres";
 const db = new PGlite();
 const client: CreditSqlClient = {
@@ -11,49 +14,63 @@ const client: CreditSqlClient = {
     ),
 };
 beforeAll(async () => {
-  await db.exec(
-    `CREATE TABLE provider_request_budget (id text primary key, scope text not null, period text not null, reserved_micros bigint not null, actual_micros bigint, status text not null)`,
-  );
+  await db.exec(providerBudgetPostgresSchemaSql());
 });
 afterAll(() => db.close());
-test("concurrent admissions and a new client share one allowance; unknown outcomes stay reserved", async () => {
-  const reserve = (id: string) =>
-    createProviderBudget(client).reserve({
-      id,
-      scope: "race",
-      period: "2026-09",
-      reserveMicros: 6,
-      maxMicros: 10,
-      maxRequests: 10,
-    });
-  const outcomes = await Promise.all([reserve("a"), reserve("b")]);
-  expect(outcomes.filter(Boolean)).toHaveLength(1);
-  const id = outcomes[0] ? "a" : "b";
-  await createProviderBudget(client).settle(id, "unknown", null);
-  expect(await reserve("c")).toBe(false);
-  await createProviderBudget(client).settle(id, "rejected", 0);
-  expect(await reserve("d")).toBe(true);
-  expect(await reserve("d")).toBe(false);
+const b = createProviderBudget(client);
+const policy = {
+  scope: "tenant",
+  period: "month",
+  maxMicros: 10,
+  maxRequests: 2,
+};
+const r = {
+  scope: "tenant",
+  period: "month",
+  maximumMicros: 6,
+  id: "a",
+  requestDigest: "digest",
+};
+const proof = {
+  actor: "operator",
+  reason: "receipt checked",
+  evidence: "ticket",
+};
+test("policy, identity, uncertain holds and exact settlement", async () => {
+  await expect(b.reserve(r)).rejects.toThrow("Missing");
+  await b.configure(policy);
+  await b.configure(policy);
+  await expect(b.configure({ ...policy, maxMicros: 20 })).rejects.toThrow(
+    "mismatch",
+  );
+  expect(await b.reserve(r)).toBe(true);
+  expect(await b.reserve(r)).toBe(false);
+  await expect(b.reserve({ ...r, requestDigest: "changed" })).rejects.toThrow(
+    "mismatch",
+  );
+  await expect(
+    b.settle({ ...r, maximumMicros: 2 }, "fulfilled", 1),
+  ).rejects.toThrow("mismatch");
+  await b.settle(r, "unknown", null);
+  await expect(b.settle(r, "rejected", 0)).rejects.toThrow("review");
+  expect(await b.reserve({ ...r, id: "b" })).toBe(false);
+  await b.resolve(r, "rejected", 0, proof);
+  expect(await b.resolve(r, "rejected", 0, proof)).toBe(false);
+  await expect(b.resolve(r, "fulfilled", 3, proof)).rejects.toThrow();
+  expect(await b.reserve(r)).toBe(false);
 });
-test("settlement is idempotent, and fulfilled requests still consume request quota", async () => {
-  const budget = createProviderBudget(client);
-  const input = {
-    id: "quota",
-    scope: "requests",
-    period: "month",
-    reserveMicros: 5,
-    maxMicros: 100,
-    maxRequests: 1,
-  };
-  expect(await budget.reserve(input)).toBe(true);
-  await budget.settle("quota", "fulfilled", 2);
-  await budget.settle("quota", "rejected", 0);
-  expect(await budget.reserve({ ...input, id: "quota2" })).toBe(false);
-  expect(
-    (
-      await db.query(
-        "SELECT actual_micros FROM provider_request_budget WHERE id='quota'",
-      )
-    ).rows[0],
-  ).toEqual({ actual_micros: 2 });
+test("overruns freeze pending review without erasing costs", async () => {
+  const a = { ...r, scope: "other" };
+  await b.configure({ ...policy, scope: a.scope });
+  expect(await b.reserve(a)).toBe(true);
+  await b.settle(a, "fulfilled", 8);
+  expect(await b.inspect(a)).toMatchObject({ frozen: true, micros: 8n });
+  const next = { ...a, id: "b", maximumMicros: 2 };
+  expect(await b.reserve(next)).toBe(false);
+  await expect(b.acknowledgeOverrun(a, 7, proof)).rejects.toThrow();
+  await b.acknowledgeOverrun(a, 8, proof);
+  expect(await b.reserve({ ...next, maximumMicros: 3 })).toBe(false);
+  expect(await b.reserve(next)).toBe(true);
+  await b.settle(next, "fulfilled", 0);
+  expect(await b.reserve({ ...next, id: "c" })).toBe(false);
 });

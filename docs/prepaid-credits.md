@@ -122,3 +122,44 @@ Use one initialized account per verified membership scope with zero initial allo
 ### Paid plan changes
 
 Only a trusted server may set increasedFrom. Pass the prior period allowance and the new cumulative allowance from Commerce. The ledger checks the prior amount, preserves reservations and consumption and applies only the positive difference. A duplicate target cannot refill spent credit. Use ordinary subscription commands for renewal. Keep the same membership ID and account after a plan change.
+
+## 0.26 migration
+
+Fence old writers, preserve a backup and test on an isolated copy. Apply both credit schema functions in one PostgreSQL transaction. Check work_usage grouped by account_id and event_id with HAVING count(\*) > 1. The new unique index blocks conflicting history. Preserve the originals and verify each event against provider evidence before a reviewed migration. Never discard rows to pass the index. Old rows lack charge_limit. Their retries fail closed until an operator independently verifies the original limit and backfills it. Use a stable provider and event namespace across all work and continuation segments of one account.
+
+For existing accounts use createCreditReconciliation(client, schema) from the prepaid-postgres entry point. Call reviewOpening(accountId, {account,reservations}, {actor,reason,evidence}) with the independently verified stored state and all reservation states ordered by reservation_id in database order. Check historical receipts, grants, reversals and provider evidence first. This records a baseline once under lock and rejects mismatches. New accounts start with a zero-hold seed. Keep historical rows intact. Every subsequent command stores a per-account revision and its effective time atomically with the receipt. Schedule reconcile(accountId) off the request path. It holds the account lock, pages through ordered operations and checks each transition, balance and reservation. It returns matched, opening-required or drift. Stop spending on drift and investigate. Matching attests only to internal consistency from the opening onward. Restrict direct SQL access and retain independent evidence.
+
+A changed charge limit, work ID, amount or reference conflicts on event replay. The authenticated requester, deferred payer and funded work must agree. A conflicting terminal result fails. After an unknown outcome, persist all measured events, independently establish the final outcome and call resolveDeferred(accountId, workId, binding, outcome, result, {actor,reason,evidence,charged,absorbed}) from an authenticated operator path. Both totals must match the work and event rows. The decision settles once without replaying the effect. Never use an unverified caller as the operator.
+
+### Provider costs
+
+Start on a clean period after reconciling old holds and closing the legacy journal. The new schema does not import old costs. For a mid-period cutover subtract all existing liabilities from both limits, preserve the old deduplication fence and resolve prior attempts in their original journal. Never start a fresh full allowance mid-period.
+
+```ts
+import {
+  createProviderBudget,
+  providerBudgetPostgresSchemaSql,
+} from "@absolutejs/billing/provider-budget";
+// Apply providerBudgetPostgresSchemaSql() once through your migration runner.
+const budget = createProviderBudget(client);
+const scope = { scope: merchantProviderId, period: utcMonth };
+await budget.configure({ ...scope, maxRequests: 500, maxMicros: 5_000_000 });
+const call = { ...scope, id: attemptId, requestDigest, maximumMicros: 20_000 };
+if (await budget.reserve(call)) {
+  // The provider adapter must enforce the approved maximum, including retries.
+  let cost: number;
+  try {
+    cost = await runBoundedCall(call);
+  } catch (error) {
+    await budget.settle(call, "unknown", null);
+    throw error;
+  }
+  await budget.settle(call, "fulfilled", cost);
+}
+```
+
+Only administrators configure policies. Derive scope, period and the digest of exact provider inputs on the server. Use unique attempt IDs across periods in a scope. Commit reservation before sending. A duplicate never authorizes another call. Use rejected with zero only for a definite no-effect outcome. A crash leaves a reservation held. Mark it unknown after fencing the worker. Only resolve(call, finalStatus, actualMicros, {actor,reason,evidence}) can settle unknown calls. An overrun freezes the entire period until acknowledgeOverrun(call, actualMicros, review) for each breach. This preserves costs. Use inspect(scope) for outstanding counts and freeze status. Monitor the requests table for stale reservations. Budget admission cannot constrain unbounded external calls or prevent direct provider access. Reject adapters that cannot enforce the maximum. Stop workers on rollback and preserve holds, reviews and event identities.
+
+### Stripe test exercise
+
+Run BILLING_STRIPE_TEST=1 bun scripts/test-stripe-invoice.ts with the Stripe CLI default test profile. The opt-in exercise creates a synthetic customer, collects a one-dollar test invoice, checks fresh payment and refund lookups, refunds the payment and deletes the customer. Test events can reach connected test webhooks. The exercise uses a test-only destination and ephemeral SQLite storage. Production receivers still need durable identity mapping and monotonic settlement versions.

@@ -1,4 +1,6 @@
+import { isDeepStrictEqual as same } from "node:util";
 import {
+  replayCreditCommand,
   validateCreditAccount,
   type CreditAccount,
   type CreditAccountStore,
@@ -34,7 +36,12 @@ CREATE TABLE IF NOT EXISTS ${n}.operations (
 CREATE TABLE IF NOT EXISTS ${n}.reservations (
   account_id text NOT NULL REFERENCES ${n}.accounts(account_id), reservation_id text NOT NULL,
   state jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (account_id, reservation_id)
-);`;
+);
+ALTER TABLE ${n}.accounts ADD COLUMN IF NOT EXISTS opening jsonb;
+ALTER TABLE ${n}.accounts ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
+ALTER TABLE ${n}.operations ADD COLUMN IF NOT EXISTS revision bigint;
+ALTER TABLE ${n}.operations ADD COLUMN IF NOT EXISTS observed_ms bigint;
+CREATE UNIQUE INDEX IF NOT EXISTS credit_revision ON ${n}.operations(account_id,revision);`;
 };
 export const createPostgresCreditAccountStore = (
   client: CreditSqlClient,
@@ -60,8 +67,10 @@ export const createPostgresCreditAccountStore = (
   return markWatched<CreditAccountStore>({
     initialize: async (accountId, seed) => {
       validateCreditAccount(seed);
+      if (seed.reserved)
+        throw Error("Initialize without outstanding reservations");
       await watched.query(
-        `INSERT INTO ${n}.accounts (account_id, state, initial_state) VALUES ($1, $2::text::jsonb, $2::text::jsonb) ON CONFLICT DO NOTHING`,
+        `INSERT INTO ${n}.accounts (account_id, state, initial_state,opening) VALUES ($1, $2::text::jsonb, $2::text::jsonb,jsonb_build_object('account',$2::text::jsonb,'reservations','[]'::jsonb)) ON CONFLICT DO NOTHING`,
         [accountId, JSON.stringify(seed)],
       );
     },
@@ -86,11 +95,17 @@ export const createPostgresCreditAccountStore = (
             );
             return (rows[0]?.state as CreditReservation | undefined) ?? null;
           },
-          save: async (operationId, receipt) => {
-            await sql.query(
-              `UPDATE ${n}.accounts SET state = $2::text::jsonb, updated_at = now() WHERE account_id = $1`,
-              [accountId, JSON.stringify(receipt.account)],
-            );
+          save: async (operationId, receipt, at) => {
+            if (!Number.isSafeInteger(at))
+              throw Error("Missing operation time");
+            const revision = (
+              await sql.query(
+                `UPDATE ${n}.accounts SET state = $2::text::jsonb, revision=revision+1,updated_at = now() WHERE account_id = $1 AND opening IS NOT NULL RETURNING revision`,
+                [accountId, JSON.stringify(receipt.account)],
+              )
+            ).rows[0]?.revision;
+            if (!revision)
+              throw Error("Review credit opening snapshot before writing");
             if (receipt.reservation)
               await sql.query(
                 `INSERT INTO ${n}.reservations (account_id, reservation_id, state) VALUES ($1, $2, $3::text::jsonb) ON CONFLICT (account_id, reservation_id) DO UPDATE SET state = EXCLUDED.state, updated_at = now()`,
@@ -101,11 +116,164 @@ export const createPostgresCreditAccountStore = (
                 ],
               );
             await sql.query(
-              `INSERT INTO ${n}.operations (account_id, operation_id, receipt) VALUES ($1, $2, $3::text::jsonb)`,
-              [accountId, operationId, JSON.stringify(receipt)],
+              `INSERT INTO ${n}.operations (account_id, operation_id, receipt,revision,observed_ms) VALUES ($1, $2, $3::text::jsonb,$4,$5)`,
+              [
+                accountId,
+                operationId,
+                JSON.stringify(receipt),
+                String(revision),
+                at!,
+              ],
             );
           },
         });
       }),
   });
 };
+export type CreditOpening = {
+  account: CreditAccount;
+  reservations: CreditReservation[];
+};
+export function createCreditReconciliation(
+  client: CreditSqlClient,
+  schema = "billing_credits",
+) {
+  const n = namespace(schema);
+  const locked = <T>(
+    accountId: string,
+    run: (
+      sql: CreditSql,
+      row: Record<string, unknown>,
+      current: CreditOpening,
+    ) => Promise<T>,
+  ) =>
+    client.transaction(async (sql) => {
+      const row = (
+        await sql.query(
+          `SELECT state,opening,revision FROM ${n}.accounts WHERE account_id=$1 FOR UPDATE`,
+          [accountId],
+        )
+      ).rows[0];
+      if (!row) throw Error("Missing credit account");
+      const reservations = (
+        await sql.query(
+          `SELECT reservation_id,state FROM ${n}.reservations WHERE account_id=$1 ORDER BY reservation_id`,
+          [accountId],
+        )
+      ).rows.map((r) => {
+        const state = r.state as CreditReservation;
+        if (state.id !== r.reservation_id)
+          throw Error("Reservation identity mismatch");
+        return state;
+      });
+      return run(sql, row, {
+        account: row.state as CreditAccount,
+        reservations,
+      });
+    });
+  return {
+    async reviewOpening(
+      accountId: string,
+      expected: CreditOpening,
+      review: { actor: string; reason: string; evidence: string },
+    ) {
+      const { actor, reason, evidence } = review;
+      if (
+        ![actor, reason, evidence].every(
+          (v) => typeof v === "string" && v.trim(),
+        )
+      )
+        throw Error("Missing opening review");
+      const snapshot = structuredClone(expected);
+      return locked(accountId, async (sql, row, current) => {
+        if (
+          row.opening ||
+          Number(row.revision) !== 0 ||
+          !same(snapshot, current)
+        )
+          throw Error("Opening snapshot mismatch or already reviewed");
+        validateCreditAccount(current.account);
+        let total = 0;
+        for (const r of current.reservations) {
+          if (!["reserved", "released", "settled"].includes(r.status))
+            throw Error("Invalid opening reservation");
+          if (r.status !== "reserved") continue;
+          for (const x of [
+            r.allocation.purchased,
+            r.allocation.period,
+            r.allocation.promotional,
+          ]) {
+            if (!Number.isSafeInteger(x) || x < 0)
+              throw Error("Invalid opening allocation");
+            total += x;
+          }
+        }
+        if (total !== current.account.reserved)
+          throw Error("Opening holds mismatch");
+        await sql.query(
+          `UPDATE ${n}.accounts SET opening=$2::text::jsonb WHERE account_id=$1`,
+          [
+            accountId,
+            JSON.stringify({
+              ...current,
+              review: { actor, reason, evidence, at: new Date().toISOString() },
+            }),
+          ],
+        );
+      });
+    },
+    reconcile: (accountId: string) =>
+      locked(accountId, async (sql, row, current) => {
+        if (!row.opening)
+          return { status: "opening-required" as const, checked: 0 };
+        const opening = row.opening as CreditOpening;
+        let account = opening.account,
+          checked = 0;
+        const holds = new Map(opening.reservations.map((r) => [r.id, r]));
+        const drift = (reason: string) => ({
+          status: "drift" as const,
+          checked,
+          reason,
+        });
+        for (;;) {
+          const page = (
+            await sql.query(
+              `SELECT revision,observed_ms,receipt FROM ${n}.operations WHERE account_id=$1 AND revision>$2 ORDER BY revision LIMIT 256`,
+              [accountId, checked],
+            )
+          ).rows;
+          for (const item of page) {
+            if (
+              Number(item.revision) !== checked + 1 ||
+              item.observed_ms == null
+            )
+              return drift("sequence");
+            const receipt = item.receipt as CreditReceipt;
+            try {
+              const replay = await replayCreditCommand(
+                { account, reservation: async (id) => holds.get(id) ?? null },
+                receipt.command,
+                Number(item.observed_ms),
+              );
+              if (!same(receipt, replay)) return drift("receipt");
+              account = replay.account;
+              if (replay.reservation)
+                holds.set(replay.reservation.id, replay.reservation);
+            } catch {
+              return drift("transition");
+            }
+            checked++;
+          }
+          if (page.length < 256) break;
+        }
+        if (checked !== Number(row.revision)) return drift("sequence");
+        if (!same(account, current.account)) return drift("balance");
+        if (
+          holds.size !== current.reservations.length ||
+          current.reservations.some((r) => !same(holds.get(r.id), r))
+        )
+          return drift("reservations");
+        return { status: "matched" as const, checked };
+      }),
+  };
+}

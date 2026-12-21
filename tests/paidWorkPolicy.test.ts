@@ -141,3 +141,12 @@ test("binding a stream cannot manufacture requester authorization from an ID", (
     policy.bindPaidExecution("member", async () => policy.authorizePaidWork()),
   ).toThrow("execution scope");
 });
+test("requested payer and funding must agree with authenticated scope", () => {
+  const p = fixture();
+  p.withPaidRequester("alice", "POST", () => {
+    expect(() => p.authorizePaidWork("bob")).toThrow("payer");
+    expect(() =>
+      p.work.run({ userSub: "bob" }, () => p.authorizePaidWork()),
+    ).toThrow("payer");
+  });
+});

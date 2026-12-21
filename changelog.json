@@ -5,6 +5,29 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Fence old writers, migrate both credit schemas, review opening snapshots and configure provider policies as described in docs/prepaid-credits.md",
+						"manual": true
+					},
+					"summary": "Enforce stored provider budgets, account-wide usage identity, reviewed settlement and replayable credit balances",
+					"symbols": [
+						"createProviderBudget",
+						"ProviderReservation",
+						"createPostgresCreditWork",
+						"createPostgresCreditAccountStore",
+						"createPaidWorkPolicy",
+						"CreditTransaction",
+						"CreditWork"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.26.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Queue reports on finalization, authorize exact collections and reconcile provider settlements under fenced delivery claims",
 					"symbols": [

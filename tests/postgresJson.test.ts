@@ -100,3 +100,98 @@ const databaseUrl = process.env.BILLING_TEST_DATABASE_URL;
   },
   30000,
 );
+
+import {
+  createProviderBudget,
+  providerBudgetPostgresSchemaSql,
+} from "../src/providerBudget";
+import { createCreditReconciliation } from "../src/prepaidPostgres";
+(databaseUrl ? test : test.skip)(
+  "competing connections share one policy and one customer event, migration stops on duplicates",
+  async () => {
+    const n = "test_" + crypto.randomUUID().replaceAll("-", "");
+    const sql = postgres(databaseUrl!, { max: 6, prepare: false });
+    const query =
+      (conn: typeof sql | postgres.TransactionSql): CreditSql["query"] =>
+      async (s, args) => ({
+        rows: [...(await conn.unsafe(s, args as (string | number | null)[]))],
+      });
+    const client: CreditSqlClient = {
+      query: query(sql),
+      transaction: async <T>(fn: (tx: CreditSql) => Promise<T>) => {
+        let result!: T;
+        await sql.begin(async (tx) => {
+          result = await fn({ query: query(tx) });
+        });
+        return result;
+      },
+    };
+    try {
+      await sql.unsafe(
+        creditAccountPostgresSchemaSql(n) +
+          creditWorkPostgresSchemaSql(n) +
+          providerBudgetPostgresSchemaSql(n),
+      );
+      const b = () => createProviderBudget(client, n);
+      const scope = { scope: "org", period: "day" };
+      await b().configure({ ...scope, maxMicros: 20, maxRequests: 10 });
+      const attempts = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          b().reserve({
+            ...scope,
+            id: String(i),
+            maximumMicros: 6,
+            requestDigest: "digest",
+          }),
+        ),
+      );
+      expect(attempts.filter(Boolean)).toHaveLength(3);
+      expect(await b().inspect(scope)).toMatchObject({
+        micros: 18n,
+        requests: 3n,
+      });
+      const w = () => createPostgresCreditWork(client, n);
+      const ledger = createCreditAccountLedger(
+        createPostgresCreditAccountStore(client, n),
+      );
+      await ledger.initialize("user", {
+        periodId: "2026-01-01T00:00:00.000Z",
+        periodEnd: null,
+        periodAllowance: 0,
+        periodRemaining: 0,
+        purchasedRemaining: 10,
+        promotionalRemaining: 0,
+        reserved: 0,
+        consumed: 0,
+        debt: 0,
+      });
+      const jobs = ["a", "b"];
+      const claims = await Promise.all(
+        [...jobs, ...jobs].map((id) => w().begin("user", id, "q", 5)),
+      );
+      expect(claims.filter((c) => c.fresh)).toHaveLength(2);
+      const results = await Promise.allSettled(
+        jobs.map((id) => w().record("user", id, "same", 3, "provider")),
+      );
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      await Promise.all(jobs.map((id) => w().finish("user", id, "ok")));
+      expect((await ledger.balance("user"))?.purchasedRemaining).toBe(7);
+      expect(
+        await createCreditReconciliation(client, n).reconcile("user"),
+      ).toEqual({ status: "matched", checked: 4 });
+      await sql.unsafe(
+        `DROP INDEX ${n}.credit_event_account;INSERT INTO ${n}.work_usage(account_id,work_id,event_id,credits,charged,reference) SELECT account_id,CASE WHEN work_id='a' THEN 'b' ELSE 'a' END,event_id,credits,charged,reference FROM ${n}.work_usage`,
+      );
+      await expect(
+        Promise.resolve(sql.unsafe(creditWorkPostgresSchemaSql(n))),
+      ).rejects.toThrow();
+      expect((await sql.unsafe(`SELECT * FROM ${n}.work_usage`)).length).toBe(
+        2,
+      );
+    } finally {
+      await sql.unsafe("DROP SCHEMA IF EXISTS " + n + " CASCADE");
+      await sql.end();
+    }
+  },
+  20000,
+);

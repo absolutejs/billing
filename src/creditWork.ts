@@ -42,7 +42,15 @@ export const canAffordCreditStep = (
     throw new Error("Invalid credit step budget");
   return budget - charged >= minimumCredits;
 };
+export type CreditWorkReview = {
+  actor: string;
+  reason: string;
+  evidence: string;
+  charged: number;
+  absorbed: number;
+};
 export type CreditWork = {
+  resolution?: CreditWorkReview & { at: string };
   /** Opt-in metered authorization, separate from the initial reservation estimate. */
   metered?: { maxCredits: number };
   /** Already debited beyond the initial reservation; never settled twice. */
@@ -68,7 +76,8 @@ const namespace = (value: string) => {
   return value;
 };
 const id = (value: string) => {
-  if (!value || value.length > 128) throw new Error("Invalid credit work ID");
+  if (typeof value !== "string" || !value.trim() || value.length > 128)
+    throw new Error("Invalid credit work ID");
 };
 const integer = (value: number) => {
   if (!Number.isSafeInteger(value) || value < 0)
@@ -85,7 +94,9 @@ export const creditWorkPostgresSchemaSql = (schema = "billing_credits") => {
     account_id text NOT NULL, work_id text NOT NULL, event_id text NOT NULL,
     credits bigint NOT NULL CHECK (credits >= 0), charged bigint NOT NULL CHECK (charged >= 0 AND charged <= credits), reference text NOT NULL,
     PRIMARY KEY(account_id, work_id, event_id), FOREIGN KEY(account_id, work_id) REFERENCES ${n}.work(account_id, work_id)
-  );`;
+  );
+ ALTER TABLE ${n}.work_usage ADD COLUMN IF NOT EXISTS charge_limit bigint CHECK(charge_limit>=0);
+ CREATE UNIQUE INDEX IF NOT EXISTS credit_event_account ON ${n}.work_usage(account_id,event_id);`;
 };
 /** Durable execution claim + capped customer charge. A crash leaves work running
  * and its credits held: never automatically rerun an uncertain external effect.
@@ -98,7 +109,7 @@ export const createPostgresCreditWork = (
   const watched = watchSqlClient(client, "work");
   const read = async (sql: CreditSql, accountId: string, workId: string) => {
     const { rows } = await sql.query(
-      `SELECT state FROM ${n}.work WHERE account_id = $1 AND work_id = $2 FOR UPDATE`,
+      `SELECT state FROM ${n}.work WHERE account_id = $1 AND work_id = $2 AND EXISTS(SELECT 1 FROM ${n}.accounts WHERE account_id=$1 AND opening IS NOT NULL) FOR UPDATE`,
       [accountId, workId],
     );
     return rows[0]?.state as CreditWork | undefined;
@@ -138,7 +149,25 @@ export const createPostgresCreditWork = (
     result: string,
     failed: boolean,
     binding?: DeferredCreditBinding,
+    review?: CreditWorkReview,
   ) => {
+    if (typeof result !== "string" || typeof failed !== "boolean")
+      throw Error("Invalid work outcome");
+    if (review) {
+      review = {
+        actor: review.actor,
+        reason: review.reason,
+        evidence: review.evidence,
+        charged: review.charged,
+        absorbed: review.absorbed,
+      };
+      id(review.actor);
+      id(review.reason);
+      id(review.evidence);
+      integer(review.charged);
+      integer(review.absorbed);
+    }
+    if (binding) binding = { ...binding };
     id(accountId);
     id(workId);
     return watched.transaction(async (sql) => {
@@ -151,7 +180,38 @@ export const createPostgresCreditWork = (
       if (binding) bindingMatches(work, binding);
       else if (work.deferred)
         throw new Error("Deferred work requires its bound worker outcome");
-      if (work.status !== "running") return work;
+      if (work.status !== "running") {
+        if (
+          work.pause ||
+          work.status !== (failed ? "failed" : "completed") ||
+          work.result !== result ||
+          (review &&
+            (!work.resolution ||
+              Object.entries(review).some(
+                ([k, v]) => work.resolution![k as keyof CreditWorkReview] !== v,
+              )))
+        )
+          throw Error("Conflicting work outcome");
+        return work;
+      }
+      if (!!work.uncertain !== !!review)
+        throw Error("Unknown work requires operator review");
+      if (review) {
+        const t = (
+          await sql.query(
+            `SELECT coalesce(sum(charged),0) AS charged,coalesce(sum(credits-charged),0) AS absorbed FROM ${n}.work_usage WHERE account_id=$1 AND work_id=$2`,
+            [accountId, workId],
+          )
+        ).rows[0]!;
+        if (
+          review.charged !== work.charged ||
+          review.absorbed !== work.absorbed ||
+          Number(t.charged) !== review.charged ||
+          Number(t.absorbed) !== review.absorbed
+        )
+          throw Error("Metered totals mismatch");
+        work.resolution = { ...review, at: new Date().toISOString() };
+      }
       await ledger(sql).execute(accountId, `work-settle:${workId}`, {
         kind: "settle",
         reservationId: `work:${workId}`,
@@ -367,6 +427,29 @@ export const createPostgresCreditWork = (
     },
     /** Settle only a durable terminal result after all usage writes are drained.
      * Unknown outcomes keep credits reserved and require operator reconciliation. */
+    resolveDeferred: async (
+      accountId: string,
+      workId: string,
+      binding: DeferredCreditBinding,
+      outcome: "succeeded" | "failed",
+      result: string,
+      review: CreditWorkReview,
+    ) => {
+      if (
+        !binding ||
+        !review ||
+        (outcome !== "failed" && outcome !== "succeeded")
+      )
+        throw Error("Invalid work review");
+      return finish(
+        accountId,
+        workId,
+        result,
+        outcome === "failed",
+        binding,
+        review,
+      );
+    },
     finishDeferred: async (
       accountId: string,
       workId: string,
@@ -380,6 +463,7 @@ export const createPostgresCreditWork = (
         outcome !== "unknown"
       )
         throw new Error("Invalid deferred outcome");
+      if (!binding) throw Error("Missing deferred binding");
       if (outcome !== "unknown")
         return finish(accountId, workId, result, outcome === "failed", binding);
       id(accountId);
@@ -388,11 +472,10 @@ export const createPostgresCreditWork = (
         const work = await read(sql, accountId, workId);
         if (!work) throw new Error("Credit work does not exist");
         bindingMatches(work, binding);
-        if (work.status === "running") {
-          if (!work.uncertain) recordUnresolved();
-          work.uncertain = true;
-          await save(sql, accountId, workId, work);
-        }
+        if (work.status !== "running") throw Error("Conflicting work outcome");
+        if (!work.uncertain) recordUnresolved();
+        work.uncertain = true;
+        await save(sql, accountId, workId, work);
         return work;
       });
     },
@@ -430,6 +513,8 @@ export const createPostgresCreditWork = (
     ) => {
       id(accountId);
       id(workId);
+      if (funding) funding = { ...funding };
+      if (metered) metered = { ...metered };
       if (funding) {
         if (
           funding.kind !== "promotional" ||
@@ -449,7 +534,12 @@ export const createPostgresCreditWork = (
           );
       }
       integer(budget);
-      if (!budget || !request || request.length > 256)
+      if (
+        !budget ||
+        typeof request !== "string" ||
+        !request.trim() ||
+        request.length > 256
+      )
         throw new Error("Invalid credit work request");
       return watched.transaction(async (sql) => {
         // One account lock serializes competing claims, including absent work rows.
@@ -463,12 +553,15 @@ export const createPostgresCreditWork = (
             existing.request !== request ||
             existing.budget !== budget ||
             existing.metered?.maxCredits !== metered?.maxCredits ||
-            JSON.stringify(existing.funding) !== JSON.stringify(funding)
+            existing.funding?.actorId !== funding?.actorId ||
+            existing.funding?.beneficiaryId !== funding?.beneficiaryId ||
+            existing.funding?.kind !== funding?.kind
           )
             throw new Error("Credit work ID reused with different input");
           return { fresh: false, work: existing };
         }
         const admission = admit ? await admit() : undefined;
+        if (admit && !admission) throw Error("Missing admission policy");
         if (admission) {
           if (
             typeof admission.policy !== "string" ||
@@ -536,12 +629,15 @@ export const createPostgresCreditWork = (
         const work = await read(sql, accountId, workId);
         if (!work) throw new Error("Credit work does not exist");
         const { rows } = await sql.query(
-          `SELECT credits, charged, reference FROM ${n}.work_usage WHERE account_id = $1 AND work_id = $2 AND event_id = $3`,
-          [accountId, workId, eventId],
+          `SELECT work_id, charge_limit, credits, charged, reference FROM ${n}.work_usage WHERE account_id = $1 AND event_id = $2`,
+          [accountId, eventId],
         );
         const previous = rows[0];
         if (previous) {
           if (
+            previous.work_id !== workId ||
+            previous.charge_limit == null ||
+            Number(previous.charge_limit) !== chargeLimit ||
             Number(previous.credits) !== credits ||
             previous.reference !== reference
           )
@@ -586,8 +682,16 @@ export const createPostgresCreditWork = (
         integer(work.charged);
         integer(work.absorbed);
         await sql.query(
-          `INSERT INTO ${n}.work_usage (account_id, work_id, event_id, credits, charged, reference) VALUES ($1, $2, $3, $4, $5, $6)`,
-          [accountId, workId, eventId, credits, charged, reference],
+          `INSERT INTO ${n}.work_usage (account_id, work_id, event_id, credits, charged, reference,charge_limit) VALUES ($1, $2, $3, $4, $5, $6,$7)`,
+          [
+            accountId,
+            workId,
+            eventId,
+            credits,
+            charged,
+            reference,
+            chargeLimit,
+          ],
         );
         await save(sql, accountId, workId, work);
         // Above the caller's own limit is a discount; the rest is cost the
