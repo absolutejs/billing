@@ -63,3 +63,87 @@ test.skipIf(!process.env.BILLING_TEST_POSTGRES)(
   },
   30000,
 );
+test.skipIf(!process.env.BILLING_TEST_POSTGRES)(
+  "Postgres workers share one delivery and collection per exact invoice",
+  async () => {
+    const pool = new Pool({
+      connectionString: process.env.BILLING_TEST_POSTGRES,
+      max: 6,
+    });
+    const ledger = createPostgresMeterLedger(
+      createPostgresTransactionRunner(pool),
+    );
+    const tenant = "ledger-customer",
+      period = { start: 20, end: 32 };
+    let invoiceId = "",
+      sent = 0;
+    const callbacks = {
+      account: "merchant",
+      mode: "review" as const,
+      binding: "endpoint",
+      async submit({ body }: { body: string }) {
+        sent++;
+        const { binding } = JSON.parse(body);
+        return { ...binding, externalId: binding.kind };
+      },
+      async lookup() {
+        throw Error();
+      },
+    };
+    const options = {
+      delivery: {
+        destinations: [
+          { ...callbacks, id: "books", kind: "report" as const },
+          {
+            ...callbacks,
+            id: "collect",
+            kind: "collect" as const,
+            minorDigits: { usd: 6 },
+          },
+        ],
+        approval: async () => ({
+          tenant,
+          invoiceId,
+          approvalId: "postgres",
+          destination: "collect",
+          actor: "host",
+          account: "merchant",
+          currency: "usd",
+          denomination: 1000000,
+          totalMicros: 6,
+          minorDigits: 6,
+          amountMinor: 6,
+          customer: "customer",
+        }),
+      },
+    };
+    const a = service(ledger, options),
+      b = service(ledger, options);
+    try {
+      await pool.query(INVOICE_SCHEMA + METER_POSTGRES_SCHEMA);
+      for (const source of ["a", "b"]) await a.meter.seal(source, period);
+      const scope = { ...request, tenant, period };
+      invoiceId = (await a.invoices.finalize(scope)).record.id;
+      const keys = await Promise.all(
+        [a, b].map((x) =>
+          x.invoices.authorizeCollection({ tenant, approvalId: "postgres" }),
+        ),
+      );
+      expect(keys[0]).toBe(keys[1]);
+      await Promise.all([a, b].map((x) => x.invoices.drainInvoices(tenant)));
+      expect(sent).toBe(2);
+      const rows = await a.invoices.invoiceDeliveries({ tenant, invoiceId });
+      expect(rows.map((row) => row.state)).toEqual(["accepted", "accepted"]);
+      expect(
+        (await b.invoices.deliveryHistory({ tenant, key: keys[0]! })).map(
+          (row) => row.action,
+        ),
+      ).toEqual(["authorized", "started", "accepted"]);
+    } finally {
+      await a.meter.dispose();
+      await b.meter.dispose();
+      await pool.end();
+    }
+  },
+  30000,
+);

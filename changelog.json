@@ -6,6 +6,21 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "Queue reports on finalization, authorize exact collections and reconcile provider settlements under fenced delivery claims",
+					"symbols": [
+						"createInvoiceLedger",
+						"InvoiceLedgerOptions",
+						"INVOICE_SCHEMA"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.25.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "Finalize sealed account usage with durable source reservations, versioned rates and reconciliation"
 				},
 				{

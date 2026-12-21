@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/billing",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "Provider-neutral pricing and invoice computation used by the hosted AbsoluteJS.ai platform. Converts metered usage into exact integer-micro line items with tiers and allowances.",
   "repository": {
     "type": "git",
@@ -101,7 +101,8 @@
     "docs/prepaid-credits.md",
     "docs/checkout-handoffs.md",
     "vue",
-    "docs/invoices.md"
+    "docs/invoices.md",
+    "docs/delivery.md"
   ],
   "scripts": {
     "build": "rm -rf dist && bun build src/index.ts src/invoices.ts src/providerBudget.ts src/ledger.ts src/prepaid.ts src/prepaidPostgres.ts src/creditWork.ts src/paidWorkPolicy.ts src/creditPurchase.ts src/checkoutHandoff.ts src/reports.ts src/health.ts src/manifest.ts --root ./src --outdir dist --sourcemap --target=bun && tsc --project tsconfig.build.json && absolute-manifest emit && bun scripts/build-vue.ts",
@@ -137,6 +138,7 @@
     "vue": "3.5.34"
   },
   "dependencies": {
+    "@absolutejs/egress": "0.4.2",
     "@absolutejs/manifest": "^0.10.0",
     "typebox": "^1.4.8"
   },

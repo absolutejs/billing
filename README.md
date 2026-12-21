@@ -2,6 +2,8 @@
 
 > Provider-neutral pricing and invoice computation used by the hosted AbsoluteJS.ai platform.
 
+**New in 0.25** — [Durable delivery and settlement](docs/delivery.md) queues reports atomically, requires independent collection approval and verifies payment outcomes. Reapply INVOICE_SCHEMA before enabling delivery.
+
 Billing prices usage snapshots with `createPlan` and `computeInvoice`. Built-in rates use exact decimal arithmetic and return integer amounts in the plan's denomination. The default is one million sub-units per currency unit.
 
 **Upgrading to 0.24** requires explicit quantities for every priced dimension, including zero. Invalid usage, mismatched currencies and unsafe totals reject the whole preview. Keep finalized historical bills unchanged.

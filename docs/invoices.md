@@ -73,6 +73,6 @@ For custom rates resolve a pure synchronous function by tenant, planVersion, dim
 
 Each account and source can occupy a period once. Matching retries return the original ID and created false. A changed roster, invoice, reservation or plan version binding fails closed. Reconciliation reloads historical evidence, recomputes charges and checks the stored snapshot, totals, plan and reservations. Protect these tables from direct modification and back them up together. This consistency check cannot authenticate a database controlled by an attacker.
 
-Finalization issues a local record only. Use its stable ID for downstream delivery, with a durable delivery queue or scanner and receiver deduplication. A crash can occur after the commit and before the caller sees created. Never use created alone as a payment trigger.
+For durable reports, separately authorized collection and payment lookup, see [delivery and settlement](delivery.md). Without a delivery configuration, finalization only creates the local invoice.
 
 Run `bash scripts/test-invoices-postgres.sh` from the repository for a disposable PostgreSQL race test.

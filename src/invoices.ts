@@ -9,7 +9,7 @@ import {
 import { integer, quantity, sum } from "./decimal";
 import { text, object, period, currency } from "./validate";
 
-type Query = (
+export type Query = (
   sql: string,
   ...values: (string | number | null)[]
 ) => Promise<Record<string, string | number | null>[]>;
@@ -39,7 +39,27 @@ export type SupplementalUsage = Evidence & {
   revision: string;
   verified: true;
 };
+import {
+  deliverySchema,
+  deliveryEngine,
+  type InvoiceDeliveryOptions,
+} from "./delivery";
+export type {
+  InvoiceRoute,
+  InvoiceDestination,
+  CollectionApproval,
+  InvoiceDeliveryOptions,
+  DeliveryReview,
+  InvoiceBinding,
+  InvoiceAcknowledgement,
+  InvoiceSettlement,
+} from "./delivery";
+export {
+  createHttpsInvoiceDestination,
+  type HttpsInvoiceOptions,
+} from "./invoiceHttps";
 export type InvoiceLedgerOptions = {
+  delivery?: InvoiceDeliveryOptions;
   ledger: {
     transaction<T>(tenant: string, run: (q: Query) => Promise<T>): Promise<T>;
   };
@@ -68,6 +88,7 @@ export const INVOICE_SCHEMA =
     "CREATE TABLE IF NOT EXISTS billing_source_periods(source TEXT NOT NULL,lo BIGINT NOT NULL,hi BIGINT NOT NULL,invoice_id TEXT NOT NULL REFERENCES billing_final_invoices(invoice_id),PRIMARY KEY(source,lo))",
     "CREATE INDEX IF NOT EXISTS billing_sources_by_invoice ON billing_source_periods(invoice_id)",
     "CREATE TABLE IF NOT EXISTS billing_plan_versions(tenant TEXT NOT NULL,version TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(tenant,version))",
+    ...deliverySchema,
   ].join(";\n") + ";";
 
 function scoped(a: InvoiceScope, b: InvoiceScope) {
@@ -177,6 +198,7 @@ export type FinalInvoice = {
 };
 export function createInvoiceLedger({
   ledger,
+  delivery,
   meter,
   roster,
   verifySupplement,
@@ -426,7 +448,9 @@ export function createInvoiceLedger({
           end,
           id,
         );
-      return { record: output(prepared, id, stamp), issues, created: true };
+      const record = output(prepared, id, stamp);
+      await engine.reports(q, record);
+      return { record, issues, created: true };
     });
   }
   async function reconcile(input: InvoiceScope) {
@@ -455,5 +479,6 @@ export function createInvoiceLedger({
       };
     });
   }
-  return { finalize, reconcile };
+  const engine = deliveryEngine(ledger, delivery, clock, reconcile);
+  return { finalize, reconcile, ...engine.api };
 }
