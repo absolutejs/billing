@@ -2,23 +2,11 @@
 
 > Provider-neutral pricing and invoice computation used by the hosted AbsoluteJS.ai platform.
 
-`@absolutejs/billing` is the pure-function layer between
-`@absolutejs/metering` (which collects usage events) and an
-invoicing backend (Stripe, QuickBooks, an internal billing engine).
+Billing prices usage snapshots with `createPlan` and `computeInvoice`. Built-in rates use exact decimal arithmetic and return integer amounts in the plan's denomination. The default is one million sub-units per currency unit.
 
-It does two things:
+**Upgrading to 0.24** requires explicit quantities for every priced dimension, including zero. Invalid usage, mismatched currencies and unsafe totals reject the whole preview. Keep finalized historical bills unchanged.
 
-1. **`createPlan(...)`** — declares a priced product: optional flat
-   base fee, per-dimension unit prices, optional graduated tiers,
-   optional per-dimension free allowances.
-2. **`computeInvoice({ plan, period, tenant, usage })`** — pure
-   function that turns a `Usage` snapshot into an `Invoice` with
-   line items and a total.
-
-All money math is done in integer **micros** (1 micro = 1/1,000,000
-of a currency unit — the same denomination Stripe stores prices in
-internally). Float drift is structurally impossible: a $0.0002
-per-request price is `200` and rounding policy is explicit.
+Use [durable invoice finalization](docs/invoices.md) for sealed Metering periods, multiple projects, supplemental usage and historical review. The calculator below is also available for previews.
 
 ```ts
 import { createPlan, computeInvoice, formatMicros } from "@absolutejs/billing";
@@ -72,7 +60,7 @@ Plan-level knobs:
   any gap
 - **`rounding`** — `'truncate'` (default; sub-cent → $0.00) or
   `'round-half-up'`
-- **`currency`** — display label; not converted
+- **`currency`** sets the pricing currency. An input currency must match.
 - **`metadata`** — arbitrary keys that flow through to the invoice
 
 ## Why pure?
@@ -206,7 +194,7 @@ const checker = createHealthChecker({
 | `billing_purchased_credits`  | public   | one purchase, renewal or refund was refused, in the last hour (an update that arrives late never counts) | 3 in a row couldn't be stored                                                                               |
 | `billing_charges`            | team     | 1% of charges failed, or 6 in a row didn't fit the customer's records                                    | 3 in a row or half of them                                                                                  |
 | `billing_daily_totals`       | team     | the ledger's rollup failed                                                                               | 3 in a row                                                                                                  |
-| `billing_pricing`            | team     | usage without a valid amount was left off an invoice or recorded                                         | never                                                                                                       |
+| `billing_pricing`            | team     | invalid usage or pricing stopped calculation                                         | never                                                                                                       |
 | `billing_spending_cap`       | team     | the cap is reached                                                                                       | the amount spent can't be read 3 times in a row: `overCap` then answers "no", so nothing stops overspending |
 | `billing_provider_budget`    | team     | half of the requests were refused because the budget is used up                                          | its table can't be read 3 times in a row                                                                    |
 | `billing_provider_estimates` | team     | 10% of requests cost more than was reserved, in the last hour                                            | never                                                                                                       |

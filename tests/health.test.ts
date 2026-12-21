@@ -529,7 +529,7 @@ describe("usage", () => {
     expect(result.message).toContain("isn't holding");
   });
 
-  test("warn about usage left off an invoice", async () => {
+  test("warn when pricing rejects a usage snapshot", async () => {
     const plan = createPlan({
       name: "p",
       pricedDimensions: { calls: { perUnitMicros: 1 } },
@@ -543,7 +543,7 @@ describe("usage", () => {
       });
     invoice(5);
     expect(await status("billing_pricing")).toBe("pass");
-    expect(invoice(Number.NaN).totalMicros).toBe(0);
+    expect(() => invoice(Number.NaN)).toThrow();
     invoice(5);
     expect(await status("billing_pricing")).toBe("warn");
   });

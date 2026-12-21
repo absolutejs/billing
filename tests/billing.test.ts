@@ -59,7 +59,7 @@ describe("createPlan", () => {
           },
         },
       }),
-    ).toThrow("must be >=");
+    ).toThrow("must increase");
   });
 });
 
@@ -101,34 +101,21 @@ describe("computeInvoice — flat per-unit", () => {
     expect(invoice.totalMicros).toBe(0);
   });
 
-  test("missing usage key treated as zero", () => {
-    const invoice = computeInvoice({
-      period: { end: 200, start: 100 },
-      plan,
-      tenant: "acme",
-      usage: {},
-    });
-    expect(invoice.totalMicros).toBe(0);
-  });
-
-  test("negative usage is ignored (not charged)", () => {
-    const invoice = computeInvoice({
-      period: { end: 200, start: 100 },
-      plan,
-      tenant: "acme",
-      usage: { requests: -100 },
-    });
-    expect(invoice.totalMicros).toBe(0);
-  });
-
-  test("non-finite usage (NaN / Infinity) is ignored", () => {
-    const invoice = computeInvoice({
-      period: { end: 200, start: 100 },
-      plan,
-      tenant: "acme",
-      usage: { requests: NaN },
-    });
-    expect(invoice.totalMicros).toBe(0);
+  test("reject missing or invalid usage before pricing", () => {
+    for (const usage of [
+      {},
+      { requests: -1 },
+      { requests: NaN },
+      { requests: Infinity },
+    ] as Record<string, number>[])
+      expect(() =>
+        computeInvoice({
+          period: { start: 1, end: 2 },
+          plan,
+          tenant: "acme",
+          usage,
+        }),
+      ).toThrow();
   });
 });
 
@@ -467,22 +454,17 @@ describe("computeInvoice — currency + metadata", () => {
     expect(invoice.currency).toBe("eur");
   });
 
-  test("per-call currency override beats the plan currency", () => {
-    const plan = createPlan({
-      currency: "eur",
-      name: "p",
-      pricedDimensions: { requests: { perUnitMicros: 100 } },
-    });
-    const invoice = computeInvoice({
-      currency: "jpy",
-      period: { end: 200, start: 100 },
-      plan,
-      tenant: "acme",
-      usage: { requests: 1 },
-    });
-    expect(invoice.currency).toBe("jpy");
+  test("reject currency mismatch", () => {
+    expect(() =>
+      computeInvoice({
+        currency: "jpy",
+        period: { start: 1, end: 2 },
+        plan: { currency: "eur", name: "plan", pricedDimensions: {} },
+        tenant: "acme",
+        usage: {},
+      }),
+    ).toThrow("Currency mismatch");
   });
-
   test("plan metadata flows through unchanged", () => {
     const plan = createPlan({
       metadata: { "price-list": "pl_2026q2", region: "us-east" },
@@ -598,5 +580,64 @@ describe("formatMicros", () => {
     expect(formatMicros(1_000_000_000, "jpy", { minorUnits: 0 })).toBe(
       "1000 JPY",
     );
+  });
+});
+describe("exact pricing", () => {
+  const price = (dim: unknown, requests = 1) =>
+    computeInvoice({
+      usage: { requests },
+      period: { start: 0, end: 1 },
+      tenant: "t",
+      plan: { name: "p", pricedDimensions: { requests: dim as never } },
+    });
+  test("decimal products and allowances round only at the selected boundary", () => {
+    expect(price({ perUnitMicros: 100 }, 0.29).totalMicros).toBe(29);
+    expect(price({ perUnitMicros: 100, freeTier: 0.1 }, 0.3).totalMicros).toBe(
+      20,
+    );
+    expect(
+      price(
+        {
+          tiers: [
+            { upTo: 0.1, perUnitMicros: 100 },
+            { upTo: Infinity, perUnitMicros: 50 },
+          ],
+        },
+        0.3,
+      ).totalMicros,
+    ).toBe(20);
+  });
+  test("reject invalid strategies, custom returns and overflow", () => {
+    for (const dim of [
+      { perUnitMicros: -1 },
+      { perUnitMicros: NaN },
+      { perUnitMicros: 1, unit: 0 },
+      { perUnitMicros: 1, price: () => 0 },
+      { price: () => Infinity },
+      { price: () => -0.01 },
+      {
+        tiers: [
+          { upTo: 1, perUnitMicros: 0 },
+          { upTo: 1, perUnitMicros: 2 },
+          { upTo: Infinity, perUnitMicros: 1 },
+        ],
+      },
+    ])
+      expect(() => price(dim)).toThrow();
+    expect(() =>
+      price({ perUnitMicros: Number.MAX_SAFE_INTEGER }, 2),
+    ).toThrow();
+    expect(() =>
+      computeInvoice({
+        tenant: "a",
+        period: { start: 0, end: 1 },
+        usage: { a: 1 },
+        plan: {
+          name: "p",
+          basePriceMicros: Number.MAX_SAFE_INTEGER,
+          pricedDimensions: { a: { perUnitMicros: 1 } },
+        },
+      }),
+    ).toThrow();
   });
 });

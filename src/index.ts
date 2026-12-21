@@ -10,10 +10,9 @@
  *   - `computeInvoice({ plan, period, tenant, usage, currency? })`
  *     — pure function that turns a `@absolutejs/metering`-shaped
  *     `Usage` snapshot (or any record of metered numbers) into an
- *     `Invoice` of line items + total. All money math is done in
- *     integer **micros** (1 micro = 1/1,000,000 of a currency unit
- *     — the same denomination Stripe uses internally) so float
- *     drift is structurally impossible.
+ *     `Invoice` with integer sub-unit amounts. Built-in rates use
+ *     exact decimal inputs with explicit rounding per line or band.
+ *     The optional invoices entry point handles durable finalization.
  *
  * Invoice sinks (push to Stripe, post to QuickBooks, mail a PDF)
  * live OUTSIDE this package, in `@absolutejs/billing-adapters/*`.
@@ -48,11 +47,22 @@ export const NANO_DENOMINATION = 1_000_000_000;
  */
 export type Rounding = "truncate" | "round-half-up";
 
-const roundMicros = (value: number, rounding: Rounding): Micros => {
-  if (rounding === "truncate") return Math.trunc(value);
-  return Math.round(value);
-};
-
+import {
+  decimal,
+  subtract,
+  divide,
+  value,
+  integer,
+  charge,
+  quantity as amount,
+} from "./decimal";
+import {
+  currency as code,
+  period as validatePeriod,
+  object,
+  text,
+  validatePlan,
+} from "./validate";
 // =============================================================================
 // Pricing config
 // =============================================================================
@@ -75,8 +85,8 @@ export type PricingTier = {
  *   - Flat per-unit: `{ perUnitMicros: 200, unit: 1024 * 1024 }`
  *     charges 200 micros ($0.0002) per MB of usage.
  *
- *   - Tiered: `{ tiers: [...], unit: 1 }` charges per the first
- *     matching `PricingTier` band.
+ *   - Tiered: `{ tiers: [...], unit: 1 }` charges each occupied
+ *     band at its own rate.
  *
  *   - Custom: `{ price: (quantity) => micros, unit: 1 }` — escape
  *     hatch for surge / caps / non-monotonic pricing. The substrate
@@ -142,33 +152,7 @@ export type Plan = {
   metadata?: Record<string, string>;
 };
 
-export const createPlan = (plan: Plan): Plan => {
-  for (const [key, dim] of Object.entries(plan.pricedDimensions)) {
-    if (dim.tiers !== undefined) {
-      if (dim.tiers.length === 0) {
-        throw new Error(`billing: dimension '${key}' has no tiers`);
-      }
-      const last = dim.tiers[dim.tiers.length - 1];
-      if (last !== undefined && Number.isFinite(last.upTo)) {
-        throw new Error(
-          `billing: dimension '${key}' final tier must have upTo: Infinity`,
-        );
-      }
-      let prev = 0;
-      for (let i = 0; i < dim.tiers.length; i += 1) {
-        const tier = dim.tiers[i]!;
-        if (tier.upTo < prev) {
-          throw new Error(
-            `billing: dimension '${key}' tier #${i} upTo (${tier.upTo}) must be >= previous (${prev})`,
-          );
-        }
-        prev = tier.upTo;
-      }
-    }
-  }
-  return plan;
-};
-
+export const createPlan = validatePlan;
 // =============================================================================
 // Invoice shape
 // =============================================================================
@@ -220,7 +204,7 @@ export type Invoice = {
   lineItems: LineItem[];
   /** Sum of all `lineItems[].amountMicros`. */
   totalMicros: Micros;
-  /** Convenience: `totalMicros / 1_000_000` as a number. */
+  /** Display only, totalMicros divided by denomination. */
   totalUnits: number;
   /** Plan-level metadata copied through unchanged. */
   metadata?: Record<string, string>;
@@ -247,56 +231,40 @@ const computeDimension = ({
   dim,
   rounding,
 }: ComputeDimensionInput): ComputeDimensionResult => {
-  const free = dim.freeTier ?? 0;
-  const charged = Math.max(0, quantity - free);
-  const unit = dim.unit ?? 1;
-  const chargedUnits = unit === 1 ? charged : charged / unit;
-
-  if (dim.perUnitMicros !== undefined) {
-    const amountMicros = roundMicros(
-      chargedUnits * dim.perUnitMicros,
-      rounding,
-    );
-    return { amountMicros, chargedQuantity: charged };
-  }
-
-  if (dim.price !== undefined) {
-    const amountMicros = roundMicros(dim.price(charged), rounding);
-    return { amountMicros, chargedQuantity: charged };
-  }
-
-  // Tiered pricing — walk tiers, allocate chargedUnits into bands.
+  const raw = subtract(decimal(quantity), decimal(dim.freeTier ?? 0));
+  const chargedQuantity = value(raw);
+  const units = divide(raw, decimal(dim.unit ?? 1));
+  if (dim.perUnitMicros !== undefined)
+    return {
+      amountMicros: charge(units, dim.perUnitMicros, rounding),
+      chargedQuantity,
+    };
+  if (dim.price !== undefined)
+    return {
+      amountMicros: charge(decimal(dim.price(chargedQuantity)), 1, rounding),
+      chargedQuantity,
+    };
   const tierBreakdown: NonNullable<LineItem["tierBreakdown"]> = [];
-  let remaining = chargedUnits;
-  let bandFloor = 0;
-  let totalMicros = 0;
-  for (let i = 0; i < dim.tiers!.length && remaining > 0; i += 1) {
-    const tier = dim.tiers![i]!;
-    const bandWidth = tier.upTo - bandFloor;
-    const unitsInTier = Math.min(remaining, bandWidth);
-    if (unitsInTier > 0) {
-      const tierMicros = roundMicros(
-        unitsInTier * tier.perUnitMicros,
-        rounding,
-      );
-      tierBreakdown.push({
-        amountMicros: tierMicros,
-        perUnitMicros: tier.perUnitMicros,
-        tierIndex: i,
-        unitsInTier,
-      });
-      totalMicros += tierMicros;
-    }
-    remaining -= unitsInTier;
-    bandFloor = tier.upTo;
+  let totalMicros = 0,
+    lower = decimal(0);
+  for (const [tierIndex, tier] of dim.tiers.entries()) {
+    const left = subtract(units, lower);
+    if (!left.n) break;
+    const upper = tier.upTo === Infinity ? units : decimal(tier.upTo);
+    const band = subtract(upper, lower);
+    const used = band.n * left.d < left.n * band.d ? band : left;
+    const amountMicros = charge(used, tier.perUnitMicros, rounding);
+    totalMicros = integer(totalMicros + amountMicros);
+    tierBreakdown.push({
+      tierIndex,
+      unitsInTier: value(used),
+      amountMicros,
+      perUnitMicros: tier.perUnitMicros,
+    });
+    lower = upper;
   }
-  return {
-    amountMicros: totalMicros,
-    chargedQuantity: charged,
-    tierBreakdown,
-  };
+  return { amountMicros: totalMicros, chargedQuantity, tierBreakdown };
 };
-
 // =============================================================================
 // computeInvoice — pure
 // =============================================================================
@@ -307,17 +275,27 @@ export type ComputeInvoiceInput = {
   period: InvoicePeriod;
   /** Metered numbers keyed by the same names as `plan.pricedDimensions`. */
   usage: Record<string, number>;
-  /** Override the plan's currency (e.g. for tenant-local invoicing). */
+  /** Optional assertion of the plan currency. */
   currency?: string;
 };
 
-export const computeInvoice = ({
+const priceInvoice = ({
   plan,
   tenant,
   period,
   usage,
   currency,
 }: ComputeInvoiceInput): Invoice => {
+  validatePlan(plan);
+  text(tenant);
+  validatePeriod(period);
+  object(usage);
+  const expected = code(plan.currency ?? "usd");
+  if (currency !== undefined && code(currency) !== expected)
+    throw Error("Currency mismatch");
+  for (const v of Object.values(usage)) amount(v);
+  for (const key of Object.keys(plan.pricedDimensions))
+    if (!Object.hasOwn(usage, key)) throw Error("Missing priced quantity");
   const rounding = plan.rounding ?? "truncate";
   const lineItems: LineItem[] = [];
 
@@ -332,15 +310,8 @@ export const computeInvoice = ({
   }
 
   for (const [key, dim] of Object.entries(plan.pricedDimensions)) {
-    const quantity = usage[key] ?? 0;
-    if (!Number.isFinite(quantity) || quantity < 0) {
-      recordBillingProblem("pricing", "invoices", "conflict");
-      continue;
-    }
+    const quantity = usage[key]!;
     const result = computeDimension({ dim, quantity, rounding });
-    if (Number.isFinite(result.amountMicros))
-      recordBillingSuccess("pricing", "invoices");
-    else recordBillingProblem("pricing", "invoices", "conflict");
     if (result.amountMicros === 0 && result.chargedQuantity === 0) continue;
     const item: LineItem = {
       amountMicros: result.amountMicros,
@@ -356,7 +327,10 @@ export const computeInvoice = ({
     lineItems.push(item);
   }
 
-  let totalMicros = lineItems.reduce((sum, item) => sum + item.amountMicros, 0);
+  let totalMicros = lineItems.reduce(
+    (sum, item) => integer(sum + item.amountMicros),
+    0,
+  );
 
   const floor = plan.minimumChargeMicros ?? 0;
   if (floor > 0 && totalMicros < floor) {
@@ -373,7 +347,7 @@ export const computeInvoice = ({
 
   const denomination = plan.denomination ?? DEFAULT_DENOMINATION;
   const invoice: Invoice = {
-    currency: currency ?? plan.currency ?? "usd",
+    currency: expected,
     denomination,
     lineItems,
     period,
@@ -384,6 +358,16 @@ export const computeInvoice = ({
   };
   if (plan.metadata !== undefined) invoice.metadata = plan.metadata;
   return invoice;
+};
+export const computeInvoice = (input: ComputeInvoiceInput): Invoice => {
+  try {
+    const result = priceInvoice(input);
+    recordBillingSuccess("pricing", "invoices");
+    return result;
+  } catch (error) {
+    recordBillingProblem("pricing", "invoices", "conflict");
+    throw error;
+  }
 };
 
 // =============================================================================

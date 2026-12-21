@@ -5,6 +5,31 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Finalize sealed account usage with durable source reservations, versioned rates and reconciliation"
+				},
+				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Supply zero explicitly for inactive dimensions, migrate conflicting currencies and tiers, and test decimal rounding against historical projections before cutover. See docs/invoices.md.",
+						"manual": true
+					},
+					"summary": "Require complete explicit usage, valid pricing and matching currency for invoices",
+					"symbols": [
+						"computeInvoice",
+						"createPlan",
+						"ComputeInvoiceInput",
+						"Plan",
+						"manifest"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.24.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Anthropic spend is shown in dollars and covers all 30 days. It read cents as dollars, and only the first 7 days of the report.",
 					"symbols": [

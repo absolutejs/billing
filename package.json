@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/billing",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "description": "Provider-neutral pricing and invoice computation used by the hosted AbsoluteJS.ai platform. Converts metered usage into exact integer-micro line items with tiers and allowances.",
   "repository": {
     "type": "git",
@@ -83,6 +83,11 @@
       "types": "./dist/paidWorkPolicy.d.ts",
       "import": "./dist/paidWorkPolicy.js",
       "default": "./dist/paidWorkPolicy.js"
+    },
+    "./invoices": {
+      "types": "./dist/invoices.d.ts",
+      "import": "./dist/invoices.js",
+      "default": "./dist/invoices.js"
     }
   },
   "publishConfig": {
@@ -95,10 +100,11 @@
     "dist",
     "docs/prepaid-credits.md",
     "docs/checkout-handoffs.md",
-    "vue"
+    "vue",
+    "docs/invoices.md"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun build src/index.ts src/providerBudget.ts src/ledger.ts src/prepaid.ts src/prepaidPostgres.ts src/creditWork.ts src/paidWorkPolicy.ts src/creditPurchase.ts src/checkoutHandoff.ts src/reports.ts src/health.ts src/manifest.ts --root ./src --outdir dist --sourcemap --target=bun && tsc --project tsconfig.build.json && absolute-manifest emit && bun scripts/build-vue.ts",
+    "build": "rm -rf dist && bun build src/index.ts src/invoices.ts src/providerBudget.ts src/ledger.ts src/prepaid.ts src/prepaidPostgres.ts src/creditWork.ts src/paidWorkPolicy.ts src/creditPurchase.ts src/checkoutHandoff.ts src/reports.ts src/health.ts src/manifest.ts --root ./src --outdir dist --sourcemap --target=bun && tsc --project tsconfig.build.json && absolute-manifest emit && bun scripts/build-vue.ts",
     "test": "bun test tests/",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write \"./**/*.{ts,json,md}\"",
@@ -118,12 +124,16 @@
   "devDependencies": {
     "@absolutejs/changelog": "^0.9.1",
     "@absolutejs/health": "0.7.0",
+    "@absolutejs/metering": "0.10.0",
+    "@absolutejs/reliability": "0.2.1",
     "@electric-sql/pglite": "^0.3.14",
     "@types/bun": "^1.3.14",
+    "@types/pg": "8.15.5",
+    "@vue/compiler-sfc": "3.5.34",
+    "pg": "8.16.3",
     "postgres": "3.4.9",
     "prettier": "^3.8.3",
     "typescript": "^5.9.0",
-    "@vue/compiler-sfc": "3.5.34",
     "vue": "3.5.34"
   },
   "dependencies": {

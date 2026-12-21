@@ -447,8 +447,7 @@ export const createBillingHealthChecks = (
     {
       audience: "team",
       impact: "degraded",
-      summary:
-        "Some usage has no valid amount, so it is left off invoices or charged wrongly.",
+      summary: "Invalid usage or pricing stopped invoice calculation.",
       title: "Pricing usage",
     },
     () =>

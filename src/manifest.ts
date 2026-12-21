@@ -24,7 +24,7 @@ export const manifest = defineManifest<Record<never, never>, BillingRuntime>()({
     accent: "#f59e0b",
     category: "commerce",
     description:
-      "Pure cost-model substrate: `createPlan` declares a priced product (base fee, per-dimension unit prices, graduated tiers, free-tier allowances, minimum charge) and `computeInvoice` turns a usage snapshot into invoice line items — all money math in integer micros, so float drift is structurally impossible. `readProviderBalances` reads what the vendors YOU pay (Anthropic, OpenAI, Twilio, Deepgram, ElevenLabs, Apollo) say you have left or have spent, so a dashboard can reconcile your own metering against vendor truth.",
+      "Pure cost-model substrate: `createPlan` declares a priced product (base fee, per-dimension unit prices, graduated tiers, free-tier allowances, minimum charge) and `computeInvoice` turns a usage snapshot into invoice line items — built-in rates use exact decimals and amounts use integer sub-units. `readProviderBalances` reads what the vendors YOU pay (Anthropic, OpenAI, Twilio, Deepgram, ElevenLabs, Apollo) say you have left or have spent, so a dashboard can reconcile your own metering against vendor truth.",
     docsUrl: "https://github.com/absolutejs/billing",
     name: "@absolutejs/billing",
     tagline: "Price your product and turn usage into invoices.",
@@ -104,7 +104,7 @@ export const manifest = defineManifest<Record<never, never>, BillingRuntime>()({
         },
       },
       description:
-        "Dry-run an invoice: price a usage snapshot through the app's plan and return the line items and total in integer micros. Pure math — nothing is charged or stored. Usage keys must match the plan's priced dimensions.",
+        "Dry-run an invoice: price a usage snapshot through the app's plan and return the line items and total in integer micros. Pure math — nothing is charged or stored. Supply every priced quantity explicitly, including zero.",
       handler: ({ periodDays, tenant, usage }, { plan }) => {
         const end = Date.now();
         const invoice = computeInvoice({
