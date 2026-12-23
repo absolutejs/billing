@@ -5,6 +5,20 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Distinguish rejected reporting credentials from unavailable reports without exposing vendor response bodies",
+					"symbols": [
+						"readProviderBalances",
+						"ProviderBalance"
+					]
+				}
+			],
+			"date": "2026-12-23",
+			"version": "0.27.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Reserve shared and per-run costs atomically across model calls, tools and sessions with independent settlement and fenced recovery",
 					"symbols": [

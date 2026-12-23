@@ -34,6 +34,8 @@ export type ProviderBalanceKind = "balance" | "quota" | "cost" | "none";
 export type ProviderBalanceStatus = "ok" | "unconfigured" | "error";
 
 export type ProviderBalance = {
+  /** HTTP status of a failed reporting request. Never includes vendor response text. */
+  reportingHttpStatus?: number;
   /** Human summary line, e.g. "$42.10 left" or "1.2M / 2M chars". */
   detail: string;
   checkedAt: string;
@@ -144,11 +146,35 @@ const unconfigured = (provider: string, label: string, note: string) => {
   return result;
 };
 
-const errored = (provider: string, label: string, message: string) => {
+class ReportingHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Reporting HTTP ${status}`);
+  }
+}
+
+const anthropicAccess =
+  "Ask a Claude Console organization admin for a separate Admin API key with access to the organization cost report. A workspace key cannot read it.";
+
+const errored = (provider: string, label: string, error: unknown) => {
+  const status = error instanceof ReportingHttpError ? error.status : undefined;
+  const denied = status === 401 || status === 403;
   const result: ProviderBalance = {
     ...base(provider, label),
-    detail: "Couldn't reach provider",
-    note: message,
+    ...(status === undefined ? {} : { reportingHttpStatus: status }),
+    detail: denied
+      ? status === 401
+        ? "Reporting key rejected (401)"
+        : "Reporting access denied (403)"
+      : "Provider report unavailable",
+    note: denied
+      ? provider === "anthropic"
+        ? anthropicAccess
+        : provider === "deepgram"
+          ? "Check the reporting key and billing:read scope."
+          : "Check the reporting credentials and permissions."
+      : status
+        ? `Reporting request returned HTTP ${status}. Retry later.`
+        : "Could not retrieve a valid report. Retry later.",
   };
 
   return result;
@@ -171,15 +197,8 @@ const fetchJson = async (
       signal: controller.signal,
     });
     if (!response.ok) {
-      // Surface the vendor's own error text (truncated) so the tile is
-      // actionable — e.g. Deepgram's "needs the billing:read scope".
-      const body = await response.text().catch(() => "");
-      const snippet = body.replace(/\s+/g, " ").trim().slice(0, 160);
-      throw new Error(
-        snippet
-          ? `HTTP ${response.status}: ${snippet}`
-          : `HTTP ${response.status}`,
-      );
+      await response.body?.cancel().catch(() => {});
+      throw new ReportingHttpError(response.status);
     }
     const json: unknown = await response.json();
 
@@ -234,7 +253,7 @@ const twilioBalance = async (creds: {
 
     return result;
   } catch (error) {
-    return errored("twilio", "Twilio", String(error));
+    return errored("twilio", "Twilio", error);
   }
 };
 
@@ -308,7 +327,7 @@ const deepgramBalance = async (creds: { apiKey: string }) => {
 
     return result;
   } catch (error) {
-    return errored("deepgram", "Deepgram", String(error));
+    return errored("deepgram", "Deepgram", error);
   }
 };
 
@@ -351,7 +370,7 @@ const elevenLabsBalance = async (creds: { apiKey: string }) => {
 
     return result;
   } catch (error) {
-    return errored("elevenlabs", "ElevenLabs", String(error));
+    return errored("elevenlabs", "ElevenLabs", error);
   }
 };
 
@@ -594,7 +613,7 @@ const openaiBalance = async (creds: { adminKey: string }) => {
 
     return result;
   } catch (error) {
-    return errored("openai", "OpenAI", String(error));
+    return errored("openai", "OpenAI", error);
   }
 };
 
@@ -637,6 +656,13 @@ const fetchAnthropicCents = async (startedAt: string, adminKey: string) => {
       { "anthropic-version": "2023-06-01", "x-api-key": adminKey },
       { timeoutMs: COST_FETCH_TIMEOUT_MS },
     );
+    if (
+      !isRecord(data) ||
+      !Array.isArray(data.data) ||
+      (data.has_more === true && !data.next_page)
+    ) {
+      throw new Error("Incomplete cost report");
+    }
     cents += sumAnthropicCosts(data);
     page =
       isRecord(data) &&
@@ -651,11 +677,7 @@ const fetchAnthropicCents = async (startedAt: string, adminKey: string) => {
 
 const anthropicBalance = async (creds: { adminKey: string }) => {
   if (!creds.adminKey) {
-    return unconfigured(
-      "anthropic",
-      "Anthropic",
-      "No balance API. Provide an sk-ant-admin Admin key to show real spend.",
-    );
+    return unconfigured("anthropic", "Anthropic", anthropicAccess);
   }
   try {
     const startedAt = new Date(costWindowStart()).toISOString();
@@ -670,11 +692,7 @@ const anthropicBalance = async (creds: { adminKey: string }) => {
 
     return result;
   } catch (error) {
-    return errored(
-      "anthropic",
-      "Anthropic",
-      `${error} — needs an sk-ant-admin Admin key (a regular API key won't work).`,
-    );
+    return errored("anthropic", "Anthropic", error);
   }
 };
 

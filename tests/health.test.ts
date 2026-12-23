@@ -679,6 +679,32 @@ describe("providers", () => {
     expect(await status("billing_provider_balances")).toBe("warn");
   });
 
+  test("reporting failures distinguish access from availability without echoing vendor text", async () => {
+    for (const code of [401, 403, 429, 503]) {
+      const [tile] = await answer(
+        { anthropic: { adminKey: "fixture" } },
+        () => new Response("private vendor details", { status: code }),
+      );
+      expect(tile?.reportingHttpStatus).toBe(code);
+      expect(tile?.status).toBe("error");
+      expect(tile?.remaining).toBeNull();
+      expect(JSON.stringify(tile)).not.toContain("private vendor details");
+      expect(tile?.note?.includes("Admin API key")).toBe(
+        code === 401 || code === 403,
+      );
+    }
+    const [missing] = await readProviderBalances({
+      anthropic: { adminKey: "" },
+    });
+    expect(missing?.status).toBe("unconfigured");
+    expect(missing?.note).toContain("organization cost report");
+    const [invalid] = await answer({ anthropic: { adminKey: "fixture" } }, () =>
+      Response.json({}),
+    );
+    expect(invalid?.status).toBe("error");
+    expect(invalid?.detail).not.toContain("$0");
+  });
+
   test("Anthropic spend covers every page of 30 days, in dollars", async () => {
     const pages: (string | null)[] = [];
     const [tile] = await answer({ anthropic: { adminKey: "k" } }, (url) => {
