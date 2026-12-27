@@ -1,6 +1,6 @@
 # Mandatory provider spending
 
-Apply `spendSchemaSql()` once in PostgreSQL. The default schemas are billing_spend for the shared policy and billing_spend_runs for individual approvals. Use a real transaction client on the primary. Configure the shared period in an administrator path. Require a fresh approval for every run. Host identities, limits, evidence and database access must never come from a model, browser or tool argument.
+Apply `spendSchemaSql()` once in PostgreSQL. The default schemas are billing_spend for the shared policy and billing_spend_runs for individual approvals. An app that may not create schemas, such as one in a shared database, passes `{ prefix: "my_spend" }` to `spendSchemaSql`, `createProviderBudget` and the run's `schema`: the tables then live in its connection's own schema. Use a real transaction client on the primary. Configure the shared period in an administrator path. Require a fresh approval for every run. Host identities, limits, evidence and database access must never come from a model, browser or tool argument.
 
 ```ts
 import {

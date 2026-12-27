@@ -1,8 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
+  budgetTables,
   createProviderBudget,
   providerBudgetPostgresSchemaSql,
+  type BudgetTables,
   type ProviderRequest,
   type BudgetReview,
 } from "./providerBudget";
@@ -41,7 +43,8 @@ export type SpendEvidence = SpendPermit & {
 };
 export type SpendPolicy = {
   client: CreditSqlClient;
-  schema?: string;
+  /** The schema of the tables, or `{ prefix }`: what `spendSchemaSql` was given. */
+  schema?: BudgetTables;
   runId: string;
   authorizationId: string;
   scope: string;
@@ -88,29 +91,44 @@ const block = (code: SpendBlocked["code"]): never => {
 const valid = (v: string) =>
   typeof v === "string" && !!v.trim() && v.length <= 200;
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
-function ns(n = "billing_spend") {
+function named(tables: BudgetTables = "billing_spend") {
+  const prefixed = typeof tables !== "string";
+  const n = prefixed ? tables.prefix : tables;
   if (!/^[a-z][a-z0-9_]{0,44}$/.test(n)) throw Error("Invalid spend schema");
-  return n;
+  const runs = n + "_runs";
+  return {
+    n: budgetTables(tables).start,
+    pending: prefixed ? n + "_pending" : "spend_pending",
+    runs: prefixed ? { prefix: runs } : runs,
+    tables,
+  };
 }
-export function spendSchemaSql(schema?: string) {
-  const n = ns(schema);
+/** The tables spend runs need. Give a schema's name, or `{ prefix }` to keep them
+ * in the connection's own schema, for an app that may not create one. */
+export function spendSchemaSql(tables?: BudgetTables) {
+  const { n, pending, runs, tables: total } = named(tables);
   return (
-    providerBudgetPostgresSchemaSql(n) +
-    providerBudgetPostgresSchemaSql(n + "_runs") +
+    providerBudgetPostgresSchemaSql(total) +
+    providerBudgetPostgresSchemaSql(runs) +
     `
- CREATE TABLE IF NOT EXISTS ${n}.runs(
+ CREATE TABLE IF NOT EXISTS ${n}runs(
  run_id text PRIMARY KEY, authorization_id text UNIQUE NOT NULL, scope text NOT NULL,period text NOT NULL,
  status text NOT NULL CHECK(status IN ('active','closed','review','reviewed')),created_at timestamptz NOT NULL DEFAULT now(),review jsonb);
- CREATE TABLE IF NOT EXISTS ${n}.attempts(
- id text PRIMARY KEY,run_id text NOT NULL REFERENCES ${n}.runs,kind text NOT NULL,route text NOT NULL,permit jsonb NOT NULL,status text NOT NULL,evidence text,actual bigint,created_at timestamptz NOT NULL DEFAULT now());
- CREATE INDEX IF NOT EXISTS spend_pending ON ${n}.attempts(run_id,status);`
+ CREATE TABLE IF NOT EXISTS ${n}attempts(
+ id text PRIMARY KEY,run_id text NOT NULL REFERENCES ${n}runs,kind text NOT NULL,route text NOT NULL,permit jsonb NOT NULL,status text NOT NULL,evidence text,actual bigint,created_at timestamptz NOT NULL DEFAULT now());
+ CREATE INDEX IF NOT EXISTS ${pending} ON ${n}attempts(run_id,status);`
   );
 }
 const port = (sql: CreditSql): CreditSqlClient => ({
   query: (q, v) => sql.query(q, v),
   transaction: (fn) => fn(sql),
 });
-function budgets(sql: CreditSql, n: string, p: SpendPermit) {
+function budgets(
+  sql: CreditSql,
+  where: BudgetTables | undefined,
+  p: SpendPermit,
+) {
+  const { runs, tables } = named(where);
   const { id, requestDigest, maximumMicros, scope, period, runId } = p;
   const request: ProviderRequest = {
     id,
@@ -120,11 +138,8 @@ function budgets(sql: CreditSql, n: string, p: SpendPermit) {
     period,
   };
   return [
-    [createProviderBudget(port(sql), n), request],
-    [
-      createProviderBudget(port(sql), n + "_runs"),
-      { ...request, scope: runId },
-    ],
+    [createProviderBudget(port(sql), tables), request],
+    [createProviderBudget(port(sql), runs), { ...request, scope: runId }],
   ] as const;
 }
 type Run = {
@@ -176,7 +191,7 @@ export async function withSpendRun<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const p = { ...input },
-    n = ns(p.schema);
+    { n, runs } = named(p.schema);
   if (
     context.getStore() ||
     ![p.scope, p.period, p.runId, p.authorizationId].every(valid) ||
@@ -190,10 +205,10 @@ export async function withSpendRun<T>(
   try {
     await p.client.transaction(async (sql) => {
       await sql.query(
-        `INSERT INTO ${n}.runs(run_id,authorization_id,scope,period,status) VALUES($1,$2,$3,$4,'active')`,
+        `INSERT INTO ${n}runs(run_id,authorization_id,scope,period,status) VALUES($1,$2,$3,$4,'active')`,
         [p.runId, p.authorizationId, p.scope, p.period],
       );
-      await createProviderBudget(port(sql), n + "_runs").configure({
+      await createProviderBudget(port(sql), runs).configure({
         scope: p.runId,
         period: p.period,
         maxMicros: p.maxMicros,
@@ -211,11 +226,11 @@ export async function withSpendRun<T>(
     const result = await p.client
       .transaction(async (sql) => {
         await sql.query(
-          `SELECT run_id FROM ${n}.runs WHERE run_id=$1 FOR UPDATE`,
+          `SELECT run_id FROM ${n}runs WHERE run_id=$1 FOR UPDATE`,
           [p.runId],
         );
         return sql.query(
-          `UPDATE ${n}.runs SET status=CASE WHEN EXISTS(SELECT 1 FROM ${n}.attempts WHERE run_id=$1 AND status='reserved') THEN 'review' ELSE 'closed' END WHERE run_id=$1 AND status='active' RETURNING status`,
+          `UPDATE ${n}runs SET status=CASE WHEN EXISTS(SELECT 1 FROM ${n}attempts WHERE run_id=$1 AND status='reserved') THEN 'review' ELSE 'closed' END WHERE run_id=$1 AND status='active' RETURNING status`,
           [p.runId],
         );
       })
@@ -225,7 +240,7 @@ export async function withSpendRun<T>(
 }
 async function reserve(run: Run, action: SpendAction) {
   const p = run.policy!;
-  const n = ns(p.schema);
+  const n = named(p.schema).n;
   const identity = {
     scope: p.scope,
     period: p.period,
@@ -252,15 +267,15 @@ async function reserve(run: Run, action: SpendAction) {
     await p.client.transaction(async (sql) => {
       const row = (
         await sql.query(
-          `SELECT status FROM ${n}.runs WHERE run_id=$1 FOR UPDATE`,
+          `SELECT status FROM ${n}runs WHERE run_id=$1 FOR UPDATE`,
           [p.runId],
         )
       ).rows[0];
       if (run.closed || row?.status !== "active") block("closed");
-      for (const [b, r] of budgets(sql, n, permit))
+      for (const [b, r] of budgets(sql, p.schema, permit))
         if (!(await b.reserve(r))) block("denied");
       await sql.query(
-        `INSERT INTO ${n}.attempts(id,run_id,kind,route,permit,status) VALUES($1,$2,$3,$4,$5::text::jsonb,'reserved')`,
+        `INSERT INTO ${n}attempts(id,run_id,kind,route,permit,status) VALUES($1,$2,$3,$4,$5::text::jsonb,'reserved')`,
         [permit.id, p.runId, action.kind, action.route, JSON.stringify(permit)],
       );
     });
@@ -299,7 +314,7 @@ async function settleFailure(run: Run, permit: SpendPermit, error: unknown) {
 }
 async function settle(run: Run, permit: SpendPermit, failed: boolean) {
   const p = run.policy!,
-    n = ns(p.schema);
+    n = named(p.schema).n;
   let result: SpendEvidence | undefined;
   try {
     const found = await p.lookup(permit);
@@ -315,14 +330,14 @@ async function settle(run: Run, permit: SpendPermit, failed: boolean) {
     await p.client.transaction(async (sql) => {
       const current = (
         await sql.query(
-          `SELECT status FROM ${n}.runs WHERE run_id=$1 FOR UPDATE`,
+          `SELECT status FROM ${n}runs WHERE run_id=$1 FOR UPDATE`,
           [p.runId],
         )
       ).rows[0];
       if (!current || !["active", "review"].includes(String(current.status)))
         block("review");
       const row = await sql.query(
-        `UPDATE ${n}.attempts SET status=$2,actual=$3,evidence=$4 WHERE id=$1 AND status='reserved' RETURNING id`,
+        `UPDATE ${n}attempts SET status=$2,actual=$3,evidence=$4 WHERE id=$1 AND status='reserved' RETURNING id`,
         [
           permit.id,
           result?.outcome ?? "unknown",
@@ -331,17 +346,16 @@ async function settle(run: Run, permit: SpendPermit, failed: boolean) {
         ],
       );
       if (!row.rows.length) block("review");
-      for (const [b, r] of budgets(sql, n, permit))
+      for (const [b, r] of budgets(sql, p.schema, permit))
         await b.settle(
           r,
           result?.outcome ?? "unknown",
           result?.actualMicros ?? null,
         );
       if (stop)
-        await sql.query(
-          `UPDATE ${n}.runs SET status='review' WHERE run_id=$1`,
-          [p.runId],
-        );
+        await sql.query(`UPDATE ${n}runs SET status='review' WHERE run_id=$1`, [
+          p.runId,
+        ]);
     });
   } catch {
     run.closed = true;
@@ -479,9 +493,9 @@ export async function reviewSpendRun(
   runId: string,
   review: BudgetReview,
   results: SpendEvidence[],
-  schema?: string,
+  schema?: BudgetTables,
 ) {
-  const n = ns(schema),
+  const n = named(schema).n,
     proof = { ...review },
     evidenceRows = structuredClone(results);
   if (
@@ -492,14 +506,14 @@ export async function reviewSpendRun(
   await client.transaction(async (sql) => {
     const row = (
       await sql.query(
-        `SELECT status FROM ${n}.runs WHERE run_id=$1 FOR UPDATE`,
+        `SELECT status FROM ${n}runs WHERE run_id=$1 FOR UPDATE`,
         [runId],
       )
     ).rows[0];
     if (!row || !["active", "review"].includes(String(row.status)))
       block("closed");
     const pending = await sql.query(
-      `SELECT permit,status FROM ${n}.attempts WHERE run_id=$1 AND status IN ('reserved','unknown') ORDER BY id`,
+      `SELECT permit,status FROM ${n}attempts WHERE run_id=$1 AND status IN ('reserved','unknown') ORDER BY id`,
       [runId],
     );
     if (pending.rows.length !== evidenceRows.length) block("review");
@@ -509,17 +523,17 @@ export async function reviewSpendRun(
         permit,
         evidenceRows.find((x) => x.id === permit.id)!,
       );
-      for (const [b, r] of budgets(sql, n, permit)) {
+      for (const [b, r] of budgets(sql, schema, permit)) {
         if (item.status === "reserved") await b.settle(r, "unknown", null);
         await b.resolve(r, result.outcome, result.actualMicros, proof);
       }
       await sql.query(
-        `UPDATE ${n}.attempts SET status=$2,actual=$3,evidence=$4 WHERE id=$1`,
+        `UPDATE ${n}attempts SET status=$2,actual=$3,evidence=$4 WHERE id=$1`,
         [permit.id, result.outcome, result.actualMicros, result.evidence],
       );
     }
     await sql.query(
-      `UPDATE ${n}.runs SET status='reviewed',review=$2::text::jsonb WHERE run_id=$1`,
+      `UPDATE ${n}runs SET status='reviewed',review=$2::text::jsonb WHERE run_id=$1`,
       [runId, JSON.stringify({ ...proof, at: new Date().toISOString() })],
     );
   });
@@ -531,14 +545,14 @@ export async function reviewSpendRun(
 export async function settleAbandonedSpendRuns(
   client: CreditSqlClient,
   options: { actor: string; olderThanMs: number; limit?: number },
-  schema?: string,
+  schema?: BudgetTables,
 ) {
-  const n = ns(schema);
+  const n = named(schema).n;
   const { actor, olderThanMs, limit = 100 } = options;
   if (!valid(actor) || !positive(olderThanMs) || !positive(limit))
     return block("policy");
   const { rows } = await client.query(
-    `SELECT run_id FROM ${n}.runs WHERE status IN ('active','review') AND created_at < now() - $1::bigint * interval '1 millisecond' ORDER BY created_at LIMIT $2::bigint`,
+    `SELECT run_id FROM ${n}runs WHERE status IN ('active','review') AND created_at < now() - $1::bigint * interval '1 millisecond' ORDER BY created_at LIMIT $2::bigint`,
     [String(olderThanMs), String(limit)],
   );
   const settled: string[] = [];
@@ -546,7 +560,7 @@ export async function settleAbandonedSpendRuns(
   for (const row of rows) {
     const runId = String(row.run_id);
     const pending = await client.query(
-      `SELECT permit FROM ${n}.attempts WHERE run_id=$1 AND status IN ('reserved','unknown') ORDER BY id`,
+      `SELECT permit FROM ${n}attempts WHERE run_id=$1 AND status IN ('reserved','unknown') ORDER BY id`,
       [runId],
     );
     try {

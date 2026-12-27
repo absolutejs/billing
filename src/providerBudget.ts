@@ -18,9 +18,23 @@ export type ProviderReservation = ProviderRequest & {
   status: "reserved" | Terminal | "unknown";
   actualMicros: number | null;
 };
-const name = (n: string) => {
-  if (!/^[a-z][a-z0-9_]{0,62}$/.test(n)) throw Error("Invalid provider schema");
-  return n;
+/** Where the tables live: a schema of their own, or, with a prefix, beside the
+ * app's tables in whichever schema its connection uses. A prefix needs no right
+ * to create schemas, which an app in a shared database does not have. */
+export type BudgetTables = string | { prefix: string };
+/** What a table's name starts with, and the SQL that must run before the first one. */
+export const budgetTables = (tables: BudgetTables) => {
+  if (typeof tables === "string") {
+    if (!/^[a-z][a-z0-9_]{0,62}$/.test(tables))
+      throw Error("Invalid provider schema");
+    return {
+      before: `CREATE SCHEMA IF NOT EXISTS ${tables};`,
+      start: `${tables}.`,
+    };
+  }
+  if (!/^[a-z][a-z0-9_]{0,49}$/.test(tables.prefix))
+    throw Error("Invalid provider table prefix");
+  return { before: "", start: `${tables.prefix}_` };
 };
 const text = (s: string) => {
   if (typeof s !== "string" || !s.trim() || s.length > 512 || s.includes("\0"))
@@ -39,20 +53,20 @@ const audit = (r: BudgetReview) =>
     evidence: text(r.evidence),
   });
 export const providerBudgetPostgresSchemaSql = (
-  schema = "billing_provider",
+  tables: BudgetTables = "billing_provider",
 ) => {
-  const n = name(schema);
-  return `CREATE SCHEMA IF NOT EXISTS ${n};
- CREATE TABLE IF NOT EXISTS ${n}.policies(scope text, period text,max_requests bigint NOT NULL CHECK(max_requests>=0),max_micros bigint NOT NULL CHECK(max_micros>=0),PRIMARY KEY(scope,period));
- CREATE TABLE IF NOT EXISTS ${n}.requests(scope text,period text,id text,digest text NOT NULL,maximum bigint NOT NULL CHECK(maximum>0),status text NOT NULL DEFAULT 'reserved',actual bigint,resolution jsonb,overrun_review jsonb,created_at timestamptz NOT NULL DEFAULT now(),settled_at timestamptz, reviewed_at timestamptz,
- PRIMARY KEY(scope,period,id),UNIQUE(scope,id),FOREIGN KEY(scope,period) REFERENCES ${n}.policies,
+  const { before, start: n } = budgetTables(tables);
+  return `${before}
+ CREATE TABLE IF NOT EXISTS ${n}policies(scope text, period text,max_requests bigint NOT NULL CHECK(max_requests>=0),max_micros bigint NOT NULL CHECK(max_micros>=0),PRIMARY KEY(scope,period));
+ CREATE TABLE IF NOT EXISTS ${n}requests(scope text,period text,id text,digest text NOT NULL,maximum bigint NOT NULL CHECK(maximum>0),status text NOT NULL DEFAULT 'reserved',actual bigint,resolution jsonb,overrun_review jsonb,created_at timestamptz NOT NULL DEFAULT now(),settled_at timestamptz, reviewed_at timestamptz,
+ PRIMARY KEY(scope,period,id),UNIQUE(scope,id),FOREIGN KEY(scope,period) REFERENCES ${n}policies,
  CHECK((status IN ('unknown','reserved') AND actual IS NULL) OR (actual IS NOT NULL AND ((status='fulfilled' AND actual>=0) OR (status='rejected' AND actual=0)))));`;
 };
 export function createProviderBudget(
   client: CreditSqlClient,
-  schema = "billing_provider",
+  tables: BudgetTables = "billing_provider",
 ) {
-  const n = name(schema),
+  const { start: n } = budgetTables(tables),
     db = watchSqlClient(client, "provider-budget");
   const locked = <T>(
     s: Scope,
@@ -67,7 +81,7 @@ export function createProviderBudget(
     return db.transaction(async (sql) => {
       const policy = (
         await sql.query(
-          `UPDATE ${n}.policies SET max_requests=max_requests WHERE scope=$1 AND period=$2 RETURNING *`,
+          `UPDATE ${n}policies SET max_requests=max_requests WHERE scope=$1 AND period=$2 RETURNING *`,
           args,
         )
       ).rows[0];
@@ -85,7 +99,7 @@ export function createProviderBudget(
   const find = async (sql: CreditSql, args: string[], r: ProviderRequest) => {
     const row = (
       await sql.query(
-        `SELECT * FROM ${n}.requests WHERE scope=$1 AND period=$2 AND id=$3`,
+        `SELECT * FROM ${n}requests WHERE scope=$1 AND period=$2 AND id=$3`,
         [...args, r.id],
       )
     ).rows[0];
@@ -100,7 +114,7 @@ export function createProviderBudget(
   const totals = async (sql: CreditSql, args: string[]) => {
     const row = (
       await sql.query(
-        `SELECT count(*) AS requests,coalesce(sum(coalesce(actual,maximum)),0) AS micros,count(*) FILTER(WHERE actual>maximum AND overrun_review IS NULL) AS frozen,count(*) FILTER(WHERE status IN ('reserved','unknown')) AS pending FROM ${n}.requests WHERE scope=$1 AND period=$2 AND status<>'rejected'`,
+        `SELECT count(*) AS requests,coalesce(sum(coalesce(actual,maximum)),0) AS micros,count(*) FILTER(WHERE actual>maximum AND overrun_review IS NULL) AS frozen,count(*) FILTER(WHERE status IN ('reserved','unknown')) AS pending FROM ${n}requests WHERE scope=$1 AND period=$2 AND status<>'rejected'`,
         args,
       )
     ).rows[0]!;
@@ -142,7 +156,7 @@ export function createProviderBudget(
       if (row.status !== (review ? "unknown" : "reserved"))
         throw Error("Provider outcome conflict or review required");
       await sql.query(
-        `UPDATE ${n}.requests SET status=$4,actual=$5,resolution=$6::text::jsonb,settled_at=now() WHERE scope=$1 AND period=$2 AND id=$3`,
+        `UPDATE ${n}requests SET status=$4,actual=$5,resolution=$6::text::jsonb,settled_at=now() WHERE scope=$1 AND period=$2 AND id=$3`,
         [...args, r.id, status, actual, review ?? null],
       );
       if (status === "fulfilled") {
@@ -162,7 +176,7 @@ export function createProviderBudget(
         amount(input.maxMicros),
       ];
       const { rows } = await db.query(
-        `INSERT INTO ${n}.policies AS p VALUES ($1,$2,$3,$4) ON CONFLICT(scope,period) DO UPDATE SET max_requests=p.max_requests WHERE p.max_requests=excluded.max_requests AND p.max_micros=excluded.max_micros RETURNING scope`,
+        `INSERT INTO ${n}policies AS p VALUES ($1,$2,$3,$4) ON CONFLICT(scope,period) DO UPDATE SET max_requests=p.max_requests WHERE p.max_requests=excluded.max_requests AND p.max_micros=excluded.max_micros RETURNING scope`,
         args,
       );
       if (!rows.length) throw Error("Provider policy mismatch");
@@ -182,7 +196,7 @@ export function createProviderBudget(
           return false;
         }
         await sql.query(
-          `INSERT INTO ${n}.requests(scope,period,id,digest,maximum) VALUES($1,$2,$3,$4,$5)`,
+          `INSERT INTO ${n}requests(scope,period,id,digest,maximum) VALUES($1,$2,$3,$4,$5)`,
           [...args, r.id, r.requestDigest, r.maximumMicros],
         );
         recordBillingSuccess("provider-admission", "requests");
@@ -227,7 +241,7 @@ export function createProviderBudget(
           return false;
         }
         await sql.query(
-          `UPDATE ${n}.requests SET overrun_review=$4::text::jsonb,reviewed_at=now() WHERE scope=$1 AND period=$2 AND id=$3`,
+          `UPDATE ${n}requests SET overrun_review=$4::text::jsonb,reviewed_at=now() WHERE scope=$1 AND period=$2 AND id=$3`,
           [...args, r.id, proof],
         );
         return true;

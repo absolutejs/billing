@@ -5,6 +5,30 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Everything that takes a spend schema's name also takes { prefix }; names keep the tables they had",
+					"symbols": [
+						"createProviderBudget",
+						"providerBudgetPostgresSchemaSql",
+						"SpendPolicy",
+						"reviewSpendRun",
+						"settleAbandonedSpendRuns"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Spend tables can live in the connection's own schema: pass { prefix } instead of a schema name, for an app that may not create schemas",
+					"symbols": [
+						"spendSchemaSql"
+					]
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.28.3"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "List credit reservations a stopped server left held, so a host can release them",
 					"symbols": [
