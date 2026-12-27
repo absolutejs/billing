@@ -83,6 +83,7 @@ import {
   withZeroCostSpend,
   currentSpendPermit,
   reviewSpendRun,
+  settleAbandonedSpendRuns,
   paidTool,
   type SpendPolicy,
   type SpendPermit,
@@ -265,4 +266,104 @@ test("only confirmed rejection can surface the provider failure for retry", asyn
       }),
     ).rejects.toThrow("charged");
   });
+});
+
+const inspectRun = (scope: string) =>
+  createProviderBudget(client, "billing_spend_runs").inspect({
+    scope,
+    period: "month",
+  });
+const statusOf = async (runId: string) =>
+  (
+    await db.query<{ status: string }>(
+      "SELECT status FROM billing_spend.runs WHERE run_id=$1",
+      [runId],
+    )
+  ).rows[0]?.status;
+const stopHalfway = (policy: SpendPolicy) =>
+  withSpendRun(policy, async () => {
+    for await (const _ of spendStream(
+      action,
+      async function* () {
+        yield 1;
+      },
+      () => false,
+    ))
+      break;
+  });
+
+test("a stopped answer with no final cost settles at its approved maximum", async () => {
+  const p = {
+    ...runtime("stopped"),
+    lookup: async () => null,
+    withoutEvidence: "charge-maximum" as const,
+  };
+  await expect(stopHalfway(p)).rejects.toThrow("charged");
+  expect(await inspectRun("stopped")).toMatchObject({
+    frozen: false,
+    micros: 6n,
+    pending: 0n,
+  });
+  expect(await statusOf("stopped")).toBe("closed");
+});
+
+test("without that choice, or when the lookup itself fails, the hold stays", async () => {
+  await expect(
+    stopHalfway({ ...runtime("held"), lookup: async () => null }),
+  ).rejects.toThrow("review");
+  await expect(
+    stopHalfway({
+      ...runtime("unread"),
+      lookup: async () => {
+        throw Error("storage down");
+      },
+      withoutEvidence: "charge-maximum",
+    }),
+  ).rejects.toThrow("review");
+  expect((await inspectRun("held")).pending).toBe(1n);
+  expect((await inspectRun("unread")).pending).toBe(1n);
+  await expect(
+    withSpendRun(
+      { ...runtime("typo"), withoutEvidence: "ignore" as "hold" },
+      async () => 1,
+    ),
+  ).rejects.toThrow("policy");
+});
+
+test("a finished answer with no reported cost costs the maximum and the run goes on", async () => {
+  await withSpendRun(
+    {
+      ...runtime("silent"),
+      lookup: async () => null,
+      maxMicros: 12,
+      withoutEvidence: "charge-maximum",
+    },
+    async () => {
+      expect(await spendCall(action, async () => 1)).toBe(1);
+      expect(await spendCall(action, async () => 2)).toBe(2);
+    },
+  );
+  expect((await inspectRun("silent")).micros).toBe(12n);
+});
+
+test("runs a crash left behind settle at their maximum, once, and only old ones", async () => {
+  let release = () => {};
+  const live = withSpendRun(runtime("dead"), () =>
+    spendCall(action, () => new Promise<void>((resolve) => (release = resolve))),
+  );
+  await Bun.sleep(20);
+  const sweep = () =>
+    settleAbandonedSpendRuns(client, { actor: "sweep", olderThanMs: 60_000 });
+  expect((await sweep()).settled).not.toContain("dead");
+  await db.query(
+    "UPDATE billing_spend.runs SET created_at = now() - interval '1 hour' WHERE run_id='dead'",
+  );
+  expect(await sweep()).toEqual({ failed: [], settled: ["dead"] });
+  expect(await sweep()).toEqual({ failed: [], settled: [] });
+  expect(await statusOf("dead")).toBe("reviewed");
+  expect(await inspectRun("dead")).toMatchObject({ micros: 6n, pending: 0n });
+  // The worker was alive after all: it learns it was given up on.
+  release();
+  await expect(live).rejects.toThrow("review");
+  expect((await inspectRun("dead")).micros).toBe(6n);
 });

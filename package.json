@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/billing",
-  "version": "0.27.1",
+  "version": "0.28.0",
   "description": "Provider-neutral pricing and invoice computation used by the hosted AbsoluteJS.ai platform. Converts metered usage into exact integer-micro line items with tiers and allowances.",
   "repository": {
     "type": "git",
@@ -89,6 +89,11 @@
       "import": "./dist/invoices.js",
       "default": "./dist/invoices.js"
     },
+    "./model-cost": {
+      "types": "./dist/modelCost.d.ts",
+      "import": "./dist/modelCost.js",
+      "default": "./dist/modelCost.js"
+    },
     "./spend": {
       "types": "./dist/spend.d.ts",
       "import": "./dist/spend.js"
@@ -110,7 +115,7 @@
     "docs/spend.md"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun build src/index.ts src/invoices.ts src/providerBudget.ts src/spend.ts src/ledger.ts src/prepaid.ts src/prepaidPostgres.ts src/creditWork.ts src/paidWorkPolicy.ts src/creditPurchase.ts src/checkoutHandoff.ts src/reports.ts src/health.ts src/manifest.ts --root ./src --outdir dist --sourcemap --target=bun && tsc --project tsconfig.build.json && absolute-manifest emit && bun scripts/build-vue.ts",
+    "build": "rm -rf dist && bun build src/index.ts src/invoices.ts src/providerBudget.ts src/spend.ts src/modelCost.ts src/ledger.ts src/prepaid.ts src/prepaidPostgres.ts src/creditWork.ts src/paidWorkPolicy.ts src/creditPurchase.ts src/checkoutHandoff.ts src/reports.ts src/health.ts src/manifest.ts --root ./src --outdir dist --sourcemap --target=bun && tsc --project tsconfig.build.json && absolute-manifest emit && bun scripts/build-vue.ts",
     "test": "bun test tests/",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write \"./**/*.{ts,json,md}\"",

@@ -57,8 +57,14 @@ export type SpendPolicy = {
     requestDigest: string;
     enforced: true;
   }>;
-  /** Independent lookup. Only a verified rejection can authorize another automatic attempt. */
-  lookup: (attempt: SpendPermit) => Promise<SpendEvidence>;
+  /** Independent lookup. Only a verified rejection can authorize another automatic attempt.
+   * Null says the provider will never report a final cost, as when a caller stops an answer
+   * halfway. A lookup that could not be made must throw instead. */
+  lookup: (attempt: SpendPermit) => Promise<SpendEvidence | null>;
+  /** What a null lookup costs. "hold", the default, keeps the reservation for an operator.
+   * "charge-maximum" settles it at the approved maximum: the budget may overstate what was
+   * spent, never understate it, and nobody has to review a stopped answer. */
+  withoutEvidence?: "hold" | "charge-maximum";
 };
 export class SpendBlocked extends Error {
   constructor(
@@ -68,6 +74,13 @@ export class SpendBlocked extends Error {
     this.name = "SpendBlocked";
   }
 }
+const MAXIMUM_CHARGED = "maximum-charged:no-final-cost";
+const atMaximum = (permit: SpendPermit): SpendEvidence => ({
+  ...permit,
+  outcome: "fulfilled",
+  actualMicros: permit.maximumMicros,
+  evidence: MAXIMUM_CHARGED,
+});
 const block = (code: SpendBlocked["code"]): never => {
   throw new SpendBlocked(code);
 };
@@ -169,7 +182,8 @@ export async function withSpendRun<T>(
     !positive(p.maxMicros) ||
     !positive(p.maxRequests) ||
     typeof p.approve !== "function" ||
-    typeof p.lookup !== "function"
+    typeof p.lookup !== "function" ||
+    ![undefined, "hold", "charge-maximum"].includes(p.withoutEvidence)
   )
     return block("policy");
   try {
@@ -276,8 +290,10 @@ async function settle(run: Run, permit: SpendPermit, failed: boolean) {
     n = ns(p.schema);
   let result: SpendEvidence | undefined;
   try {
-    result = evidence(permit, { ...(await p.lookup(permit)) });
-    if (!failed && result.outcome === "rejected") result = undefined;
+    const found = await p.lookup(permit);
+    if (found) result = evidence(permit, { ...found });
+    else if (p.withoutEvidence === "charge-maximum") result = atMaximum(permit);
+    if (!failed && result?.outcome === "rejected") result = undefined;
   } catch {
     result = undefined;
   }
@@ -488,6 +504,46 @@ export async function reviewSpendRun(
       [runId, JSON.stringify({ ...proof, at: new Date().toISOString() })],
     );
   });
+}
+
+/** Settle runs whose worker is gone, each pending attempt at its approved maximum, so a crash
+ * cannot hold a budget until someone notices. Choose an age no live run can reach: a worker
+ * that is still going can no longer settle its run and must be treated as stopped. */
+export async function settleAbandonedSpendRuns(
+  client: CreditSqlClient,
+  options: { actor: string; olderThanMs: number; limit?: number },
+  schema?: string,
+) {
+  const n = ns(schema);
+  const { actor, olderThanMs, limit = 100 } = options;
+  if (!valid(actor) || !positive(olderThanMs) || !positive(limit))
+    return block("policy");
+  const { rows } = await client.query(
+    `SELECT run_id FROM ${n}.runs WHERE status IN ('active','review') AND created_at < now() - $1::bigint * interval '1 millisecond' ORDER BY created_at LIMIT $2::bigint`,
+    [String(olderThanMs), String(limit)],
+  );
+  const settled: string[] = [];
+  const failed: string[] = [];
+  for (const row of rows) {
+    const runId = String(row.run_id);
+    const pending = await client.query(
+      `SELECT permit FROM ${n}.attempts WHERE run_id=$1 AND status IN ('reserved','unknown') ORDER BY id`,
+      [runId],
+    );
+    try {
+      await reviewSpendRun(
+        client,
+        runId,
+        { actor, reason: "abandoned run", evidence: MAXIMUM_CHARGED },
+        pending.rows.map((item) => atMaximum(item.permit as SpendPermit)),
+        schema,
+      );
+      settled.push(runId);
+    } catch {
+      failed.push(runId);
+    }
+  }
+  return { failed, settled };
 }
 
 let fixture: Run | undefined;
