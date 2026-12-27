@@ -234,7 +234,9 @@ test("session holds through close, lost close leaves an audited pending row", as
     expect(() => session.send()).toThrow("closed");
   });
   expect(n).toBe(1);
-  await expect(withSpendRun(runtime("crash"), async()=>open())).rejects.toThrow("review");
+  await expect(
+    withSpendRun(runtime("crash"), async () => open()),
+  ).rejects.toThrow("review");
   expect(
     (
       await createProviderBudget(client, "billing_spend_runs").inspect({
@@ -349,7 +351,10 @@ test("a finished answer with no reported cost costs the maximum and the run goes
 test("runs a crash left behind settle at their maximum, once, and only old ones", async () => {
   let release = () => {};
   const live = withSpendRun(runtime("dead"), () =>
-    spendCall(action, () => new Promise<void>((resolve) => (release = resolve))),
+    spendCall(
+      action,
+      () => new Promise<void>((resolve) => (release = resolve)),
+    ),
   );
   await Bun.sleep(20);
   const sweep = () =>
@@ -366,4 +371,53 @@ test("runs a crash left behind settle at their maximum, once, and only old ones"
   release();
   await expect(live).rejects.toThrow("review");
   expect((await inspectRun("dead")).micros).toBe(6n);
+});
+
+test("a block caused by a failed request says what failed", async () => {
+  await createProviderBudget(client, "billing_spend").configure({
+    scope: "causes",
+    period: "month",
+    maxMicros: 100,
+    maxRequests: 10,
+  });
+  const lost = Error("connection reset");
+  const failing = (id: string, work: () => Promise<unknown>) =>
+    withSpendRun(
+      {
+        ...runtime(id),
+        scope: "causes",
+        lookup: async () => null,
+        withoutEvidence: "charge-maximum",
+      },
+      work,
+    ).then(
+      () => null,
+      (error: unknown) => error,
+    );
+  const calls = {
+    call: () =>
+      spendCall(action, async () => {
+        throw lost;
+      }),
+    stream: async () => {
+      for await (const _ of spendStream(
+        action,
+        async function* () {
+          yield 1;
+          throw lost;
+        },
+        () => false,
+      ));
+    },
+    session: async () =>
+      spendSession(action, () => {
+        throw lost;
+      }),
+  };
+  for (const [id, work] of Object.entries(calls))
+    expect(await failing("cause-" + id, work)).toMatchObject({
+      cause: lost,
+      code: "charged",
+      name: "SpendBlocked",
+    });
 });
