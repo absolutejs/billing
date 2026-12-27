@@ -5,6 +5,39 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "A lookup may return null when a provider will never report a final cost, and withoutEvidence can settle that call at its approved maximum instead of holding it for review",
+					"symbols": [
+						"SpendPolicy"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Price a model call from its token usage and your rate card, exactly, with the most it can cost before it is sent and the marked-up price",
+					"symbols": [
+						"modelCostMicros",
+						"maximumModelCostMicros",
+						"modelRatesFor",
+						"markedUpMicros",
+						"ModelRates",
+						"ModelUsage",
+						"ModelTokenRates"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Settle spending runs a crash left behind at their approved maximum",
+					"symbols": [
+						"settleAbandonedSpendRuns"
+					]
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.28.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Distinguish rejected reporting credentials from unavailable reports without exposing vendor response bodies",
 					"symbols": [
