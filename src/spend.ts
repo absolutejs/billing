@@ -69,8 +69,9 @@ export type SpendPolicy = {
 export class SpendBlocked extends Error {
   constructor(
     readonly code: "policy" | "closed" | "denied" | "review" | "charged",
+    options?: ErrorOptions,
   ) {
-    super("Billing spend blocked (" + code + ")");
+    super("Billing spend blocked (" + code + ")", options);
     this.name = "SpendBlocked";
   }
 }
@@ -285,6 +286,17 @@ function evidence(permit: SpendPermit, result: SpendEvidence) {
     block("review");
   return result;
 }
+/** Settling a failed request can block the run. What failed first is kept as
+ *  the block's cause, or a host would only ever see that it was charged. */
+async function settleFailure(run: Run, permit: SpendPermit, error: unknown) {
+  try {
+    await settle(run, permit, true);
+  } catch (blocked) {
+    if (blocked instanceof SpendBlocked && blocked.cause === undefined)
+      throw new SpendBlocked(blocked.code, { cause: error });
+    throw blocked;
+  }
+}
 async function settle(run: Run, permit: SpendPermit, failed: boolean) {
   const p = run.policy!,
     n = ns(p.schema);
@@ -354,15 +366,16 @@ export async function spendCall<T>(
   const r = active();
   if (free(r, a)) return fn();
   const p = await reserve(r, a);
-  let failed = true;
+  let result: T;
   try {
     if (r.closed) block("closed");
-    const result = await attempt.run(p, fn);
-    failed = false;
-    return result;
-  } finally {
-    await settle(r, p, failed);
+    result = await attempt.run(p, fn);
+  } catch (error) {
+    await settleFailure(r, p, error);
+    throw error;
   }
+  await settle(r, p, false);
+  return result;
 }
 export async function* spendStream<T>(
   a: SpendAction,
@@ -376,7 +389,8 @@ export async function* spendStream<T>(
   }
   const p = await reserve(r, a);
   let iterator: AsyncIterator<T> | undefined,
-    done = false;
+    done = false,
+    failure: { error: unknown } | undefined;
   try {
     if (r.closed) block("closed");
     iterator = attempt.run(p, () => fn()[Symbol.asyncIterator]());
@@ -393,12 +407,17 @@ export async function* spendStream<T>(
       }
       yield item.value;
     }
+  } catch (error) {
+    failure = { error };
+    throw error;
   } finally {
     if (!done)
       try {
         await attempt.run(p, async () => iterator?.return?.());
       } finally {
-        await settle(r, p, true);
+        await (failure
+          ? settleFailure(r, p, failure.error)
+          : settle(r, p, true));
       }
   }
 }
@@ -448,7 +467,7 @@ export function spendSession<S extends { close: (...args: any[]) => any }>(
         },
       });
     } catch (e) {
-      await settle(r, p, true);
+      await settleFailure(r, p, e);
       throw e;
     }
   })();

@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Keep the failed request's own error as the cause when its spend run is blocked",
+					"symbols": [
+						"SpendBlocked"
+					]
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.28.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "A lookup may return null when a provider will never report a final cost, and withoutEvidence can settle that call at its approved maximum instead of holding it for review",
 					"symbols": [
