@@ -7,6 +7,7 @@ import {
 import {
   createPostgresCreditAccountStore,
   creditAccountPostgresSchemaSql,
+  findAbandonedReservations,
   type CreditSql,
   type CreditSqlClient,
 } from "../src/prepaidPostgres";
@@ -88,6 +89,34 @@ const databaseUrl = process.env.BILLING_TEST_DATABASE_URL;
       await work.finish("test", "work", "done", false);
       expect((await work.get("test", "work"))?.status).toBe("completed");
       expect((await ledger.balance("test"))?.reserved).toBe(0);
+      for (const id of ["settled", "left", "running"])
+        await ledger.execute("test", `hold:${id}`, {
+          credits: 1,
+          kind: "reserve",
+          reservationId: id,
+        });
+      await ledger.execute("test", "settle", {
+        credits: 1,
+        kind: "settle",
+        reservationId: "settled",
+      });
+      await sql.unsafe(
+        `update ${schema}.reservations set updated_at=now()-interval '2 hours' where reservation_id<>'running'`,
+      );
+      const search = { olderThanMs: 3_600_000 };
+      const abandoned = await findAbandonedReservations(client, search, schema);
+      expect(abandoned.map((item) => item.reservation.id)).toEqual(["left"]);
+      expect(abandoned[0]?.accountId).toBe("test");
+      await ledger.execute("test", "release", {
+        kind: "release",
+        reservationId: "left",
+      });
+      expect(await findAbandonedReservations(client, search, schema)).toEqual(
+        [],
+      );
+      await expect(
+        findAbandonedReservations(client, { olderThanMs: 0 }, schema),
+      ).rejects.toThrow("Invalid reservation search");
       const rows = await sql.unsafe(
         `select jsonb_typeof(state) as kind from ${schema}.accounts union all select jsonb_typeof(state) from ${schema}.work union all select jsonb_typeof(state) from ${schema}.reservations union all select jsonb_typeof(receipt) from ${schema}.operations`,
       );

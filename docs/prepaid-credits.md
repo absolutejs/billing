@@ -22,6 +22,10 @@ Apply `creditAccountPostgresSchemaSql()` followed by `creditWorkPostgresSchemaSq
 
 A process crash or unknown effect outcome deliberately leaves work running and its reservation held. Do not automatically replay it or release the hold merely because time passed. Reconcile the effect and metering before finishing it. This is an at-most-once execution claim with an explicit uncertain state, not a guarantee that an external provider executes exactly once.
 
+### Holds a stopped server left behind
+
+`findAbandonedReservations(client, { olderThanMs })` lists reservations still held after an age you choose. It only reads. Pick an age no live work reaches, confirm the work ended, then send `release` or `settle` through your usual command path. Do not use it for work whose outcome is unknown.
+
 ## Migrating a mixed legacy balance
 
 `migrateLegacyCreditAccount` preserves `max(0, periodAllowance + bonusCredits - consumed)` without inventing historical purchase provenance. It first allocates known current-period consumption against period allowance, carries only the residual bonus balance, and records any deficit. Legacy carryover is classified as promotional because the old mixed column cannot prove which credits were purchased. Keep the original row and its payment/usage history as immutable migration evidence. Future verified purchases go to the purchased bucket.

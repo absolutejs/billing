@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "List credit reservations a stopped server left held, so a host can release them",
+					"symbols": [
+						"findAbandonedReservations"
+					]
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.28.2"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Keep the failed request's own error as the cause when its spend run is blocked",
 					"symbols": [

@@ -130,6 +130,29 @@ export const createPostgresCreditAccountStore = (
       }),
   });
 };
+/** Credits still set aside by work that ended without settling or releasing
+ * them, because its server stopped. Choose an age no live work reaches, check
+ * nothing unsettled remains, then release each through your usual command path.
+ * This only reads. */
+export const findAbandonedReservations = async (
+  client: CreditSql,
+  options: { olderThanMs: number; limit?: number },
+  schema = "billing_credits",
+) => {
+  const n = namespace(schema);
+  const { olderThanMs, limit = 100 } = options;
+  for (const value of [olderThanMs, limit])
+    if (!Number.isSafeInteger(value) || value <= 0)
+      throw new Error("Invalid reservation search");
+  const { rows } = await client.query(
+    `SELECT r.account_id,r.state FROM ${n}.accounts a JOIN ${n}.reservations r ON r.account_id=a.account_id WHERE (a.state->>'reserved')::bigint>0 AND r.state->>'status'='reserved' AND r.updated_at<now()-$1::bigint*interval '1 millisecond' ORDER BY r.updated_at LIMIT $2::bigint`,
+    [String(olderThanMs), String(limit)],
+  );
+  return rows.map((row) => ({
+    accountId: String(row.account_id),
+    reservation: row.state as CreditReservation,
+  }));
+};
 export type CreditOpening = {
   account: CreditAccount;
   reservations: CreditReservation[];
