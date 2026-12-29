@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Keep the credit amount input and slider separated on desktop and mobile"
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.28.4"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Everything that takes a spend schema's name also takes { prefix }; names keep the tables they had",
 					"symbols": [
