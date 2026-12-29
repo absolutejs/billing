@@ -11,4 +11,5 @@ test("published picker uses universal Vue rendering and scoped styles", async ()
   expect(html).toContain("data-v-absolute-credit-picker");
   const css = await Bun.file(new URL("../dist/vue/credit-amount-picker.css", import.meta.url)).text();
   expect(css).toContain("[data-v-absolute-credit-picker]");
+  expect(css).toMatch(/\.picker-slider[^{}]*\{[^}]*margin:\s*1rem 0 0/u);
 });
