@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/billing",
-  "version": "0.28.4",
+  "version": "0.28.5",
   "description": "Provider-neutral pricing and invoice computation used by the hosted AbsoluteJS.ai platform. Converts metered usage into exact integer-micro line items with tiers and allowances.",
   "repository": {
     "type": "git",
@@ -97,7 +97,8 @@
     "./spend": {
       "types": "./dist/spend.d.ts",
       "import": "./dist/spend.js"
-    }
+    },
+    "./diagnostics": "./diagnostics.mjs"
   },
   "publishConfig": {
     "access": "public"
@@ -112,7 +113,8 @@
     "vue",
     "docs/invoices.md",
     "docs/delivery.md",
-    "docs/spend.md"
+    "docs/spend.md",
+    "diagnostics.mjs"
   ],
   "scripts": {
     "build": "rm -rf dist && bun build src/index.ts src/invoices.ts src/providerBudget.ts src/spend.ts src/modelCost.ts src/ledger.ts src/prepaid.ts src/prepaidPostgres.ts src/creditWork.ts src/paidWorkPolicy.ts src/creditPurchase.ts src/checkoutHandoff.ts src/reports.ts src/health.ts src/manifest.ts --root ./src --outdir dist --sourcemap --target=bun && tsc --project tsconfig.build.json && absolute-manifest emit && bun scripts/build-vue.ts",
@@ -157,7 +159,9 @@
     "doctorWiring": {
       "contract": 1,
       "evidence": "credit-receipt"
-    }
+    },
+    "doctorContract": 1,
+    "doctorHostChecks": true
   },
   "peerDependencies": {
     "@absolutejs/health": ">=0.6.0 <0.8.0",
