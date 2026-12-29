@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Ship offline billing diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.28.5"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Keep the credit amount input and slider separated on desktop and mobile"
 				}
